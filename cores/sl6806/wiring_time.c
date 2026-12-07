@@ -295,10 +295,14 @@ void delay(uint32_t ms)
         yield();
 }
 
+void (*sl6806_yield_hook)(void);
+
 /* Weak so a sketch can override it - same contract as Arduino's yield(). */
 __attribute__((weak)) void yield(void)
 {
     /* Reading the counter here is what keeps the wrap accumulator honest
      * during long waits. */
     (void)sl6806_cycles();
+    if (sl6806_yield_hook)
+        sl6806_yield_hook();
 }

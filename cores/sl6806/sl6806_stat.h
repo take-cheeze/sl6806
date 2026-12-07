@@ -63,10 +63,12 @@ extern "C" {
 
 /* Run modes, as reported in run_mode below. These are the values the Makefile
  * passes as -DSL6806_RUN_MODE; they live here because the host needs the
- * mapping too. TAKEOVER never appears in a reply - it registers no handler. */
+ * mapping too. TAKEOVER and USB never appear in a reply - they register no
+ * handler. USB is TAKEOVER with Serial on the USB serial port. */
 #define SL6806_RUN_HOOK     0
 #define SL6806_RUN_TAKEOVER 1
 #define SL6806_RUN_POLL     2
+#define SL6806_RUN_USB      3
 
 /*
  * The reply. Fixed 40-byte layout, decoded on the host with a struct format,

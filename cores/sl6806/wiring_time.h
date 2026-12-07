@@ -45,6 +45,9 @@ uint32_t micros(void);
 void     delay(uint32_t ms);
 void     delayMicroseconds(uint32_t us);
 void     yield(void);
+/* Run by yield() (and so by delay()): background work such as servicing the
+ * USB serial port. NULL for none. */
+extern void (*sl6806_yield_hook)(void);
 
 /*
  * Cap on how long delay() and delayMicroseconds() may block, in

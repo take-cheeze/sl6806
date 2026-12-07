@@ -16,11 +16,13 @@ instead of letting the load fail in a confusing way.
 """
 
 import argparse
+import glob
 import os
 import shutil
 import string
 import subprocess
 import sys
+import time
 
 DEFAULT_BASE = 0x820000
 
@@ -126,6 +128,28 @@ def check_mode(tool, sudo, chip_args):
     print("bootloader mode confirmed (%s %s %s)" % (vendor, product, rev))
 
 
+def usb_serial_port(wait=3.0):
+    """The tty of a sketch built with RUN_MODE=usb (1209:0001), or None."""
+    deadline = time.time() + wait
+    while True:
+        for dev in glob.glob("/sys/bus/usb/devices/*"):
+            try:
+                with open(os.path.join(dev, "idVendor")) as f:
+                    vid = f.read().strip()
+                with open(os.path.join(dev, "idProduct")) as f:
+                    pid = f.read().strip()
+            except OSError:
+                continue
+            if (vid, pid) != ("1209", "0001"):
+                continue
+            ttys = glob.glob(os.path.join(dev, "*", "tty", "tty*"))
+            if ttys:
+                return "/dev/" + os.path.basename(ttys[0])
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.2)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -171,6 +195,11 @@ def main():
 
     print("uploading %s (%d bytes) to 0x%x" % (args.image, size, args.base))
     r = run(tool, cmd, sudo)
+    if r.returncode != 0 and usb_serial_port():
+        # RUN_MODE=usb: the sketch dropped the boot ROM's link before
+        # simple_exec could report back.
+        print("running as a USB serial port: %s" % usb_serial_port())
+        return
     if r.returncode != 0:
         sys.exit("error: smtlink_dump failed (exit %d).\n"
                  "       If it reported a pipe/stall error, the device is\n"

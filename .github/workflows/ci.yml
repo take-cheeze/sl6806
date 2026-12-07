@@ -116,6 +116,11 @@ jobs:
               make SKETCH=examples/TouchDemo MODE=firmware \
                    BUILD_DIR=build/TouchDemo-firmware EXTRA_FLAGS=-Werror
               arm-none-eabi-size build/TouchDemo-firmware/TouchDemo.elf
+          - name: UsbSerial (payload, RUN_MODE=usb)
+            run: |
+              make SKETCH=examples/UsbSerial MODE=payload RUN_MODE=usb \
+                   BUILD_DIR=build/UsbSerial-payload EXTRA_FLAGS=-Werror
+              arm-none-eabi-size build/UsbSerial-payload/UsbSerial.elf
           - name: SdCard (payload)
             run: |
               make SKETCH=examples/SdCard MODE=payload \

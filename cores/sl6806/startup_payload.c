@@ -65,6 +65,7 @@
 #include "sl6806_console.h"
 #include "sl6806_stat.h"
 #include "wiring_time.h"
+#include "sl6806_usbcdc.h"
 
 /*
  * How long loop() may block in poll mode. Comfortably under the host's ~1 s
@@ -94,7 +95,7 @@ void sl6806_run_loop(void);
  * This is what tools/sl6806-monitor polls the console ring with. */
 #define CMD_USER_READMEM 64
 
-#if SL6806_RUN_MODE != SL6806_RUN_TAKEOVER
+#if SL6806_RUN_MODE != SL6806_RUN_TAKEOVER && SL6806_RUN_MODE != SL6806_RUN_USB
 
 /*
  * The host decodes this with a fixed struct format (see
@@ -225,7 +226,7 @@ __attribute__((weak)) void sl6806_usb_userfn_init(sl6806_usb_userfn_t *fn)
 {
     (void)fn;
 }
-#endif /* != SL6806_RUN_TAKEOVER */
+#endif /* != SL6806_RUN_TAKEOVER, SL6806_RUN_USB */
 
 static void runtime_init(void)
 {
@@ -256,11 +257,18 @@ void _start(void)
     sl6806_set_block_limit(SL6806_POLL_BLOCK_LIMIT_MS);
 #endif
 
+#if SL6806_RUN_MODE == SL6806_RUN_USB
+    /* Before setup(), so everything setup() prints reaches the port. */
+    sl6806_usbcdc_console();
+#endif
+
     sl6806_run_setup();
 
-#if SL6806_RUN_MODE == SL6806_RUN_TAKEOVER
-    for (;;)
+#if SL6806_RUN_MODE == SL6806_RUN_TAKEOVER || SL6806_RUN_MODE == SL6806_RUN_USB
+    for (;;) {
         sl6806_run_loop();
+        yield();
+    }
 #else
 #if SL6806_RUN_MODE == SL6806_RUN_HOOK
     userfn.cb2     = payload_idle_cb;
