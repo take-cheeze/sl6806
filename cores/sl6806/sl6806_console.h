@@ -139,6 +139,9 @@ int    sl6806_console_poll(sl6806_console_pkt_t *pkt);
 int    sl6806_console_available(void);
 int    sl6806_console_read(void);
 int    sl6806_console_peek(void);
+/* Input from another channel (the USB serial port); bytes that do not fit
+ * are dropped. */
+void   sl6806_console_feed(const uint8_t *buf, size_t len);
 
 #ifdef __cplusplus
 }

@@ -187,3 +187,15 @@ int sl6806_console_read(void)
         _sl6806_console.rx_tail++;
     return c;
 }
+
+void sl6806_console_feed(const uint8_t *buf, size_t len)
+{
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        if (_sl6806_console.rx_head - _sl6806_console.rx_tail >= SL6806_CONSOLE_RX_SIZE)
+            return;
+        _sl6806_console.rx[_sl6806_console.rx_head & RX_MASK] = buf[i];
+        _sl6806_console.rx_head++;
+    }
+}

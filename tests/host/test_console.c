@@ -264,6 +264,22 @@ static void test_rx(void)
     CHECK(sl6806_console_available() == 0, "rx should be drained");
 }
 
+static void test_feed(void)
+{
+    uint8_t big[SL6806_CONSOLE_RX_SIZE + 10];
+
+    reset();
+    sl6806_console_feed((const uint8_t *)"ab", 2);
+    CHECK(sl6806_console_read() == 'a' && sl6806_console_read() == 'b',
+          "fed bytes should read back in order");
+
+    memset(big, 'x', sizeof(big));
+    sl6806_console_feed(big, sizeof(big));
+    CHECK(sl6806_console_available() == SL6806_CONSOLE_RX_SIZE,
+          "a full rx ring should drop the rest, got %d",
+          sl6806_console_available());
+}
+
 int main(void)
 {
     printf("SL6806 console tests\n");
@@ -277,6 +293,7 @@ int main(void)
     test_oversized_single_write();
     test_space_accounting();
     test_rx();
+    test_feed();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;

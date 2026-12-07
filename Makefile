@@ -6,6 +6,7 @@
 #   make SKETCH=examples/Blink run             upload, then monitor
 #   make SKETCH=examples/Blink calibrate       measure the real CPU clock
 #   make SKETCH=examples/Blink RUN_MODE=poll   drive loop() from USB polls
+#   make SKETCH=examples/Blink RUN_MODE=usb    Serial on a USB serial port
 #   make SKETCH=examples/Blink MODE=firmware   build a flashable FIRM image
 #   make clean
 #
@@ -49,6 +50,7 @@ CORE_C   := $(CORE_DIR)/wiring_time.c $(CORE_DIR)/wiring_digital.c \
             $(CORE_DIR)/sl6806_sd.c $(CORE_DIR)/sl6806_fat.c \
             $(CORE_DIR)/sl6806_uart.c $(CORE_DIR)/sl6806_firm.c \
             $(CORE_DIR)/sl6806_hwinit.c $(CORE_DIR)/sl6806_dvp.c \
+            $(CORE_DIR)/sl6806_usbcdc.c \
             $(CORE_DIR)/syscalls.c \
             $(CORE_DIR)/gfx/Framebuffer.c $(CORE_DIR)/gfx/font5x7.c \
             $(CORE_DIR)/gfx/LcdBus.c
@@ -66,12 +68,15 @@ LDSCRIPT := ld/sl6806_payload.ld
 MODE_DEF := -DSL6806_BUILD_PAYLOAD=1 -DSL6806_BUILD_FIRMWARE=0
 endif
 
-# hook (default) = ROM idle callback, poll = the SCSI handler, takeover = spin.
+# hook (default) = ROM idle callback, poll = the SCSI handler, takeover = spin,
+# usb = takeover with Serial on the device's own USB serial port.
 # See the note at the top of cores/sl6806/startup_payload.c: if a sketch prints
 # setup()'s output and then never ticks, the ROM's idle callback is not
 # periodic on that unit and RUN_MODE=poll is the fix.
 ifeq ($(RUN_MODE),takeover)
 MODE_DEF += -DSL6806_RUN_MODE=1
+else ifeq ($(RUN_MODE),usb)
+MODE_DEF += -DSL6806_RUN_MODE=3
 else ifeq ($(RUN_MODE),poll)
 MODE_DEF += -DSL6806_RUN_MODE=2
 else
