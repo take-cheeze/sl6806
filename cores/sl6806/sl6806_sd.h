@@ -251,6 +251,22 @@ extern "C" {
  * no-op. It is transcribed as a comment rather than as code because
  * performing a no-op is not a fact about the hardware.
  */
+/*
+ * [V] THE CHIP HAS TWO SD HOSTS, and the P20's TF slot is the second (its
+ * variant.h, SL6806_TF_SD_HOST). SD0 is the one above and below, the mask
+ * ROM's; SD1 is what the stock application drives, from its sd_cfg_init
+ * (FIRM 0x00D45A38) and the deinit that names both (0x00D99E1E). Select one
+ * with sl6806_sd_select_host() before anything else; SD0 is the default.
+ */
+#define SL6806_SD_HOST0         0u
+#define SL6806_SD_HOST1         1u
+#define SL6806_SD_HOST_COUNT    2u
+#define SL6806_SD1_BASE         0x40004000u
+#define SL6806_SD1_MODULE_ID    43u
+#define SL6806_SD1_ROMCLK_REG   0x40080084u   /* ROM clock 65, same layout as 17 */
+#define SL6806_SD1_PADS         0x000325B8u, 0x00032DABu, 0x00030DBBu, \
+                                0x000315BBu, 0x00031DBBu, 0x000335B0u
+
 #define SL6806_SD_MODULE_ID     36u
 #define SL6806_SD_ROMCLK_ID     17u
 #define SL6806_SD_ROMCLK_REG    0x40080080u
@@ -328,6 +344,20 @@ typedef struct {
  * nobody has read yet.
  */
 int sl6806_sd_begin(sl6806_sd_card_t *card);
+
+/* Which host the calls drive: SL6806_SD_HOST0 (default) or SL6806_SD_HOST1.
+ * 0, or -1 for a host that does not exist. Ends any card in use. */
+int sl6806_sd_select_host(unsigned host);
+
+/*
+ * [M] Bring the selected host up as sl6806_sd_begin() does, then identify the
+ * card by calling the mask ROM's own HAL_SD_Init (0x455A) with the
+ * bootloader's handle. On SD1 this works on hardware where the transcription
+ * above gets no response, and the reads below work after it. The ROM's polls
+ * are unbounded: with no card, or a card that never answers, this may not
+ * return. Check the slot's card-detect pad first.
+ */
+int sl6806_sd_begin_rom(sl6806_sd_card_t *card);
 
 /*
  * Bring the *controller* up and stop there: pads, module 36, ROM clock 17,

@@ -87,6 +87,12 @@
  * name in new code. The old one stays because sketches use it. */
 #define PIN_TP_RESET  PIN_EXT_RESET
 
+/* [V] The TF slot is on the second SD host (sl6806_sd.h, SL6806_SD_HOST1),
+ * with its card-detect contact on bank 1 pin 17, low with a card in: the
+ * stock application's disk init, FIRM 0x00D45AFA. */
+#define SL6806_TF_SD_HOST        1u
+#define SL6806_TF_DETECT_PAD     0x00018800u
+
 /* Peripherals known to exist on this board from the firmware analysis.
  * Listed so the hardware inventory lives with the board definition; only the
  * display has a driver:
