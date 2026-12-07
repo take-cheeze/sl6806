@@ -1,4 +1,34 @@
-# The TF card slot: the host is `0x40003000`, and the driver was in the ROM
+# The TF card slot: the host is `0x40004000`, and the driver was in the ROM
+
+## [M] The TF slot is the second host, 2026-12-07
+
+**The chip has two SD hosts, and the P20's TF slot is on the second.** Everything
+below drove the first, which is why no command ever completed.
+
+| | SD0 (below) | SD1 (the TF slot) |
+|---|---|---|
+| base | `0x40003000` | `0x40004000` |
+| module clock | 36 | 43 |
+| ROM clock | 17, `0x40080080` | 65, `0x40080084` (same layout) |
+| pads | bank 1 pins 12..17 | `0x325B8 0x32DAB 0x30DBB 0x315BB 0x31DBB 0x335B0` |
+
+From the stock application: `sd_cfg_init` (FIRM `0x00D45A38`) sets up clock 65
+and the bank-3 pads, and the deinit at `0x00D99E1E` names both hosts with their
+clocks. Card detect is bank 1 pin 17 (`0x18800`), low with a card in
+(`0x00D45AFA`).
+
+SD1 also stays silent under the transcribed identification in `sl6806_sd_begin()`.
+**Calling the mask ROM's `HAL_SD_Init` (`0x455A`) with the bootloader's handle
+works**: `sl6806_sd_begin_rom()`. The ROM fills a 0x58-byte card information
+block (capacity, a u64 at +0x48; block size at +0x50; card type at +0x56, 2 =
+SDHC). After that, `sl6806_sd_read_block()` and the FAT reader read the card.
+`examples/SdCard` identified a 16 GB SDHC card and listed its FAT32 volume.
+
+Why the transcription fails on SD1 is open. The ROM's polls are unbounded, so
+`sl6806_sd_begin_rom()` checks nothing: look at the card-detect pad first.
+
+The rest of this document is the SD0 history.
+
 
 The capability table has said "SD — not yet, hardware confirmed present, no
 driver" since this project started. This is the decode that ends the first

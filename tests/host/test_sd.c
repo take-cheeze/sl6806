@@ -661,6 +661,24 @@ static void test_end(void)
           "and the driver knows it is no longer up");
 }
 
+/* SD1 is the P20's TF slot: its own ROM clock register and module, and SD0's
+ * left alone (the hardware path, sl6806_sd_begin_rom, calls the mask ROM and is
+ * not modelled). */
+static void test_select_host(void)
+{
+    printf("the second host\n");
+    model_reset();
+    CHECK(sl6806_sd_select_host(SL6806_SD_HOST_COUNT) == -1, "an unknown host is refused");
+    CHECK(sl6806_sd_select_host(SL6806_SD_HOST1) == 0, "SD1 can be selected");
+    *cell(SL6806_SD1_ROMCLK_REG) = SL6806_SD_ROMCLK_BIT;
+    *cell(ROMCLK_REG) = SL6806_SD_ROMCLK_BIT;
+    sl6806_sd_end();
+    CHECK(!(*cell(SL6806_SD1_ROMCLK_REG) & SL6806_SD_ROMCLK_BIT), "ending SD1 stops ROM clock 65");
+    CHECK(*cell(ROMCLK_REG) & SL6806_SD_ROMCLK_BIT, "and leaves SD0's ROM clock 17 running");
+    CHECK(sl6806_sd_read_block(0, NULL) == SL6806_SD_ERR_STATE, "with no card up, reads are refused");
+    CHECK(sl6806_sd_select_host(SL6806_SD_HOST0) == 0, "SD0 can be selected again");
+}
+
 int main(void)
 {
     printf("test_sd\n");
@@ -676,6 +694,7 @@ int main(void)
     test_read_guards();
     test_capacity();
     test_end();
+    test_select_host();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;

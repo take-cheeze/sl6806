@@ -27,7 +27,27 @@
 #include "sl6806_padctl.h"
 #include "wiring_time.h"
 
-#define SD(off) (SL6806_SD_BASE + (off))
+/* The host the calls below drive (sl6806_sd_select_host). */
+typedef struct {
+    uint32_t base;
+    unsigned module_id;
+    uint32_t romclk_reg;
+    uint32_t pads[6];
+    unsigned pad_count;
+} sd_host_t;
+
+static const sd_host_t g_hosts[SL6806_SD_HOST_COUNT] = {
+    /* SD0: the mask ROM's bring-up, 0x3D3A0, on the bootloader's six pads. */
+    { SL6806_SD_BASE, SL6806_SD_MODULE_ID, SL6806_SD_ROMCLK_REG,
+      { SL6806_SD_PAD_CLK_BL, SL6806_SD_PAD_CMD_BL, SL6806_SD_PAD_D0,
+        SL6806_SD_PAD_D1, SL6806_SD_PAD_D2, SL6806_SD_PAD_D3 }, 6u },
+    /* SD1: the stock application's sd_cfg_init (FIRM 0x00D45A38). */
+    { SL6806_SD1_BASE, SL6806_SD1_MODULE_ID, SL6806_SD1_ROMCLK_REG,
+      { SL6806_SD1_PADS }, 6u },
+};
+static const sd_host_t *g_host = &g_hosts[SL6806_SD_HOST0];
+
+#define SD(off) (g_host->base + (off))
 
 /*
  * Poll bounds. The command one is the mask ROM's own (ROM 0x427C counts down
@@ -382,16 +402,14 @@ static int sd_clocks_on(void)
 {
     /* [V] the bootloader's six, 0x0082167C - the product's own bus, not the
      * mask ROM's generic three. See sl6806_sd.h. */
-    sl6806_pad_configure(SL6806_SD_PAD_CLK_BL);
-    sl6806_pad_configure(SL6806_SD_PAD_CMD_BL);
-    sl6806_pad_configure(SL6806_SD_PAD_D0);
-    sl6806_pad_configure(SL6806_SD_PAD_D1);
-    sl6806_pad_configure(SL6806_SD_PAD_D2);
-    sl6806_pad_configure(SL6806_SD_PAD_D3);
+    unsigned i;
 
-    sl6806_module_disable(SL6806_SD_MODULE_ID);
+    for (i = 0; i < g_host->pad_count; i++)
+        sl6806_pad_configure(g_host->pads[i]);
+
+    sl6806_module_disable(g_host->module_id);
     delay(5);
-    if (!sl6806_module_enable(SL6806_SD_MODULE_ID))
+    if (!sl6806_module_enable(g_host->module_id))
         return SL6806_SD_ERR_CLOCK;
 
     /* The ROM waits here with a bare countdown of 2000 (0x0000BC10) before
@@ -401,7 +419,7 @@ static int sd_clocks_on(void)
     /* ROM 0x2E5C is called as (17, 10) first. For this id the dispatcher only
      * recognises 8 and 59, which set and clear bit 4 of the same register, so
      * 10 selects neither and nothing is written. */
-    sl6806_mmio_set(SL6806_SD_ROMCLK_REG, SL6806_SD_ROMCLK_BIT);
+    sl6806_mmio_set(g_host->romclk_reg, SL6806_SD_ROMCLK_BIT);
 
     return SL6806_SD_OK;
 }
@@ -677,14 +695,100 @@ void sl6806_sd_end(void)
 {
     /* [V] ROM 0x0003D2F0: the same three pads on function 15, then the
      * module gate, then the ROM clock. */
-    sl6806_pad_configure(0x00016790u);
-    sl6806_pad_configure(0x00017790u);
-    sl6806_pad_configure(0x00016F90u);
+    if (g_host == &g_hosts[SL6806_SD_HOST0]) {
+        sl6806_pad_configure(0x00016790u);
+        sl6806_pad_configure(0x00017790u);
+        sl6806_pad_configure(0x00016F90u);
+    }
 
-    sl6806_module_disable(SL6806_SD_MODULE_ID);
-    sl6806_mmio_clr(SL6806_SD_ROMCLK_REG, SL6806_SD_ROMCLK_BIT);
+    sl6806_module_disable(g_host->module_id);
+    sl6806_mmio_clr(g_host->romclk_reg, SL6806_SD_ROMCLK_BIT);
 
     g_ready = 0;
+}
+
+int sl6806_sd_select_host(unsigned host)
+{
+    if (host >= SL6806_SD_HOST_COUNT)
+        return -1;
+    g_host = &g_hosts[host];
+    g_ready = 0;
+    return 0;
+}
+
+/* [V] The ROM's HAL_SD_Init (0x455A) and what it reads from and fills in: the
+ * handle the bootloader builds at 0x008227F0, and the card information block
+ * the application reads at FIRM 0x00C44A96. */
+#define ROM_HAL_SD_INIT      0x0000455Au
+#define ROM_HANDLE_BYTES     0xCCu
+#define ROM_INFO_BYTES       0x58u
+#define ROM_INFO_CAPACITY    0x48u   /* u64, bytes */
+#define ROM_INFO_BLOCK_SIZE  0x50u   /* u32 */
+#define ROM_INFO_RCA         0x54u   /* u16 */
+#define ROM_INFO_TYPE        0x56u   /* u8: 0 SDSC v1, 1 SDSC v2, 2 SDHC */
+
+static uint32_t g_rom_handle[ROM_HANDLE_BYTES / 4u];
+static uint32_t g_rom_buf[2][1024];
+
+/* The ROM dispatches card events through the handle's +0x8C during
+ * initialisation; none needs an answer when nothing is interrupt driven. */
+static int rom_event(void *handle, int event, int arg)
+{
+    (void)handle;
+    (void)event;
+    (void)arg;
+    return 0;
+}
+
+int sl6806_sd_begin_rom(sl6806_sd_card_t *card)
+{
+    typedef int (*hal_sd_init_fn)(uint32_t *handle, uint8_t *info);
+    uint8_t info[ROM_INFO_BYTES];
+    uint64_t capacity;
+    unsigned i;
+    int err;
+
+    g_ready = 0;
+    for (i = 0; i < sizeof(g_card); i++)
+        ((unsigned char *)&g_card)[i] = 0;
+
+    err = sl6806_sd_controller_begin(0x80000000u, SL6806_SD_CLKCR_IDENT);
+    if (err != SL6806_SD_OK)
+        return err;
+
+    for (i = 0; i < ROM_HANDLE_BYTES / 4u; i++)
+        g_rom_handle[i] = 0;
+    for (i = 0; i < ROM_INFO_BYTES; i++)
+        info[i] = 0;
+    g_rom_handle[0] = g_host->base;
+    g_rom_handle[1] = 0x80000000u;        /* the bootloader's clock edge */
+    g_rom_handle[3] = 0x10000000u;        /* SL6806_SD_CLKCR_RUN, by field */
+    g_rom_handle[4] = 12u;
+    g_rom_handle[5] = 3u;
+    g_rom_handle[6] = 0xFFFu;
+    g_rom_handle[7] = 8u;
+    g_rom_handle[8] = 8u;
+    g_rom_handle[12] = 1u;
+    g_rom_handle[13] = 0xFFFFFFFFu;
+    g_rom_handle[0x8C / 4] = (uint32_t)(uintptr_t)&rom_event;
+    g_rom_handle[0x9C / 4] = (uint32_t)(uintptr_t)g_rom_buf[0];
+    g_rom_handle[0xA4 / 4] = (uint32_t)(uintptr_t)g_rom_buf[1];
+
+    if (((hal_sd_init_fn)(ROM_HAL_SD_INIT | 1u))(g_rom_handle, info) != 0)
+        return SL6806_SD_ERR_NO_CARD;
+
+    capacity = 0;
+    for (i = 0; i < 8u; i++)
+        capacity |= (uint64_t)info[ROM_INFO_CAPACITY + i] << (8u * i);
+    g_card.rca = (uint16_t)(info[ROM_INFO_RCA] | (info[ROM_INFO_RCA + 1] << 8));
+    g_card.type = (info[ROM_INFO_TYPE] == 2u) ? SL6806_SD_TYPE_SDHC
+                : (info[ROM_INFO_TYPE] == 1u) ? SL6806_SD_TYPE_SDSC_V2
+                : SL6806_SD_TYPE_SDSC_V1;
+    g_card.block_count = (uint32_t)(capacity / SD_BLOCK_SIZE);
+    g_ready = 1;
+    if (card)
+        *card = g_card;
+    return SL6806_SD_OK;
 }
 
 /* ------------------------------------------------------------------ */

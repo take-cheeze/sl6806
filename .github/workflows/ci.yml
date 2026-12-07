@@ -116,6 +116,16 @@ jobs:
               make SKETCH=examples/TouchDemo MODE=firmware \
                    BUILD_DIR=build/TouchDemo-firmware EXTRA_FLAGS=-Werror
               arm-none-eabi-size build/TouchDemo-firmware/TouchDemo.elf
+          - name: SdCard (payload)
+            run: |
+              make SKETCH=examples/SdCard MODE=payload \
+                   BUILD_DIR=build/SdCard-payload EXTRA_FLAGS=-Werror
+              arm-none-eabi-size build/SdCard-payload/SdCard.elf
+          - name: SdCard (firmware)
+            run: |
+              make SKETCH=examples/SdCard MODE=firmware \
+                   BUILD_DIR=build/SdCard-firmware EXTRA_FLAGS=-Werror
+              arm-none-eabi-size build/SdCard-firmware/SdCard.elf
           - name: CameraDemo (payload)
             run: |
               make SKETCH=examples/CameraDemo MODE=payload \
