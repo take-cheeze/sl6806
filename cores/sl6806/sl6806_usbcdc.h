@@ -32,6 +32,9 @@ int sl6806_usbcdc_dtr(void);
 unsigned sl6806_usbcdc_write(const void *data, unsigned len);
 /* The next byte from the host, or -1. */
 int sl6806_usbcdc_read(void);
+/* One line of counters for a status display: configured, DTR, polls, setup
+ * packets, bus resets, packets in and out, bytes queued, the data TXCSR. */
+int sl6806_usbcdc_describe(char *buf, unsigned len);
 /* Drops off the bus. */
 void sl6806_usbcdc_disconnect(void);
 

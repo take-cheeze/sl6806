@@ -12,6 +12,7 @@
 #include "sl6806_console.h"
 #include "wiring_time.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #define USB_BASE 0x40040000u
@@ -149,6 +150,7 @@ static struct {
     uint8_t tx[4096];
     unsigned tx_head, tx_tail;
     int seen_reset;
+    uint32_t polls, setups, resets, in_pkts, out_pkts;
     int host_gone; /* the open port stopped reading: stop waiting for it */
 } g;
 
@@ -202,8 +204,31 @@ static void configure_eps(void)
     R8(INDEX) = 0;
 }
 
+static void clear_toggle(uint8_t ep_addr)
+{
+    uint8_t ep = ep_addr & 0x0F;
+
+    if (ep == 0 || ep > EP_DATA)
+        return;
+    R8(INDEX) = ep;
+    if (ep_addr & 0x80)
+        R16(TXCSR) = (uint16_t)(R16(TXCSR) | TXCSR_CLRDATATOG);
+    else
+        R16(RXCSR) = (uint16_t)(R16(RXCSR) | RXCSR_CLRDATATOG);
+    R8(INDEX) = 0;
+}
+
+static void wait_ms(uint32_t ms)
+{
+    uint32_t start = millis();
+
+    while (millis() - start < ms) {
+    }
+}
+
 static void handle_setup(const uint8_t *s)
 {
+    g.setups++;
     uint8_t type = s[0], req = s[1];
     uint16_t value = (uint16_t)(s[2] | (s[3] << 8));
     uint16_t length = (uint16_t)(s[6] | (s[7] << 8));
@@ -254,7 +279,18 @@ static void handle_setup(const uint8_t *s)
             ep0_in(zero, 2, length);
             return;
         }
-        case 1: case 3: case 11: /* CLEAR/SET_FEATURE, SET_INTERFACE */
+        case 1: /* CLEAR_FEATURE: an endpoint's halt restarts its data toggle */
+            if ((type & 0x1F) == 2 && value == 0)
+                clear_toggle(s[4]);
+            R16(CSR0) = CSR0_SVDRXPKTRDY | CSR0_DATAEND;
+            return;
+        case 11: /* SET_INTERFACE restarts every toggle on the host side */
+            clear_toggle(0x80 | EP_NOTIFY);
+            clear_toggle(0x80 | EP_DATA);
+            clear_toggle(EP_DATA);
+            R16(CSR0) = CSR0_SVDRXPKTRDY | CSR0_DATAEND;
+            return;
+        case 3: /* SET_FEATURE */
             R16(CSR0) = CSR0_SVDRXPKTRDY | CSR0_DATAEND;
             return;
         default:
@@ -325,6 +361,7 @@ static void ep0_event(void)
 
 static void bus_reset(void)
 {
+    g.resets++;
     g.configured = 0;
     g.pending_addr = 0;
     g.in_ptr = NULL;
@@ -337,8 +374,6 @@ static void bus_reset(void)
 
 void sl6806_usbcdc_begin(void)
 {
-    volatile uint32_t n;
-
     memset(&g, 0, sizeof(g));
     g.line_coding[0] = 0x00; /* 115200 8N1 */
     g.line_coding[1] = 0xC2;
@@ -347,8 +382,7 @@ void sl6806_usbcdc_begin(void)
 
     NVIC_ICER1 = (1u << (USB_IRQ_CORE - 32)) | (1u << (USB_IRQ_DMA - 32));
     R8(POWER) = 0; /* SoftConn off: the host sees the ROM's device leave (ROM 0x53DC) */
-    for (n = 0; n < 2000000u; n++) {
-    }
+    wait_ms(100);
     (void)R8(INTRUSB);
     (void)R16(INTRTX);
     (void)R16(INTRRX);
@@ -366,6 +400,8 @@ void sl6806_usbcdc_poll(void)
     uint8_t usb = R8(INTRUSB);
     uint16_t tx = R16(INTRTX);
     uint16_t rx = R16(INTRRX);
+
+    g.polls++;
 
     if (usb & USB_RESET) {
         g.seen_reset = 1;
@@ -390,6 +426,7 @@ void sl6806_usbcdc_poll(void)
                     g.rx_head = (g.rx_head + 1u) % sizeof(g.rx);
                 }
                 R16(RXCSR) = csr & ~RXCSR_RXPKTRDY;
+                g.out_pkts++;
             }
         }
         if (csr & RXCSR_SENTSTALL)
@@ -405,6 +442,7 @@ void sl6806_usbcdc_poll(void)
                 n++;
             }
             R16(TXCSR) = (uint16_t)((csr & ~TXCSR_SENTSTALL) | TXCSR_TXPKTRDY);
+            g.in_pkts++;
         }
         if (g.tx_head == g.tx_tail)
             g.host_gone = 0; /* it is reading again */
@@ -443,6 +481,20 @@ int sl6806_usbcdc_read(void)
     return c;
 }
 
+int sl6806_usbcdc_describe(char *buf, unsigned len)
+{
+    uint16_t txcsr;
+
+    R8(INDEX) = EP_DATA;
+    txcsr = R16(TXCSR);
+    R8(INDEX) = 0;
+    return snprintf(buf, len, "usb c%d d%d p%lu s%lu r%lu i%lu o%lu q%u t%04x",
+                    g.configured, g.line_state & 1, (unsigned long)g.polls,
+                    (unsigned long)g.setups, (unsigned long)g.resets,
+                    (unsigned long)g.in_pkts, (unsigned long)g.out_pkts,
+                    (g.tx_head - g.tx_tail) % (unsigned)sizeof(g.tx), txcsr);
+}
+
 int sl6806_usbcdc_dtr(void)
 {
     return g.configured && (g.line_state & 1u);
@@ -455,11 +507,9 @@ int sl6806_usbcdc_dtr(void)
 void sl6806_usbcdc_disconnect(void)
 {
     unsigned ep;
-    volatile uint32_t n;
 
     R8(POWER) = 0;
-    for (n = 0; n < 200000u; n++) {
-    }
+    wait_ms(10);
     R8(INDEX) = 0;
     if (R16(CSR0) & CSR0_RXPKTRDY)
         R16(CSR0) = CSR0_SVDRXPKTRDY;
