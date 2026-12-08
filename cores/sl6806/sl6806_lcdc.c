@@ -97,8 +97,11 @@ void sl6806_lcdc_stats_reset(void)
 
 /* Pixel bytes held back so that the last transfer of a stream - and only the
  * last - can be the one that releases CS. See pixels()/pixels_end(). */
-static uint8_t  g_pend[16];
-static unsigned g_npend;
+/* PIXEL_STREAM: the pixels of a RAMWR, as the bytes leave the pin, until a
+ * transfer's worth is ready (send_stream). */
+#define STREAM_BYTES 2048u
+static uint16_t g_pend[STREAM_BYTES / 2];
+static unsigned g_npend;               /* pixels */
 
 /* ------------------------------------------------------------ plumbing */
 
@@ -149,11 +152,18 @@ static void irq_quiet(void)
  * write-back-and-recheck is the vendor's, not belt and braces: the bit is
  * write-1-to-clear and the next transfer's wait_idle() would otherwise see
  * the previous completion. */
+static int go_wait(void);
+
 static int go(void)
 {
-    uint32_t n;
-
     sl6806_mmio_set(R(SL6806_LCDC_XFER), SL6806_LCDC_XFER_GO);
+    return go_wait();
+}
+
+/* The transfer started by go() or send_stream(): wait for it to finish. */
+static int go_wait(void)
+{
+    uint32_t n;
 
     n = POLL_LIMIT;
     for (;;) {
@@ -270,6 +280,42 @@ static int send_data(const uint8_t *buf, unsigned n)
     return go();
 }
 
+/* [V] 0x00821CC8's data phase: one transfer of `n` bytes (1..65536, a whole
+ * number of words in `buf`), started first and then fed to the FIFO as it
+ * drains. */
+static int send_stream(const uint32_t *buf, unsigned n)
+{
+    unsigned words = (n + 3u) / 4u;
+    unsigned i = 0;
+
+    sl6806_mmio_write(R(SL6806_LCDC_LENGTH), n - 1u);
+    sl6806_mmio_field(R(SL6806_LCDC_XFER), 2, 2, 2);
+    sl6806_mmio_field(R(SL6806_LCDC_XFER), 20, 2, 0);
+    sl6806_mmio_set(R(SL6806_LCDC_XFER), SL6806_LCDC_XFER_WRITE);
+
+    if (wait_idle() != 0)
+        return -1;
+    irq_quiet();
+    sl6806_mmio_set(R(SL6806_LCDC_XFER), SL6806_LCDC_XFER_GO);
+
+    /* One word per look at the fill, as the bootloader does: how deep the
+     * FIFO really is has not been measured. */
+    while (i < words) {
+        uint32_t k = POLL_LIMIT;
+
+        while (((sl6806_mmio_read(R(SL6806_LCDC_STATUS)) >> SL6806_LCDC_STAT_FILL_SHIFT)
+                & SL6806_LCDC_STAT_FILL_MASK) > SL6806_LCDC_FIFO_ROOM_AT) {
+            if (!--k) {
+                g_stats.timeouts++;
+                report_timeout();
+                return -1;
+            }
+        }
+        sl6806_mmio_write(R(SL6806_LCDC_FIFO_WR), buf[i++]);
+    }
+    return go_wait();
+}
+
 /*
  * [V] 0x00821BB2 - the command frame: opcode, 0, command, 0.
  *
@@ -379,7 +425,7 @@ static void bus_command(uint8_t cmd, const uint8_t *args, uint8_t nargs)
             return;
 }
 
-/* Push the staged bytes. `last` releases CS first, ending the transaction
+/* Push the staged pixels. `last` releases CS first, ending the transaction
  * on this transfer - the controller wants that decided before the transfer
  * starts, which is the whole reason for staging. */
 static int emit_pending(int last)
@@ -390,39 +436,41 @@ static int emit_pending(int last)
         return 0;
     if (last)
         cs_release();
-    rc = send_data(g_pend, g_npend);
+    rc = send_stream((const uint32_t *)(const void *)g_pend, g_npend * 2u);
     g_npend = 0;
     return rc;
 }
 
-static void stage(uint8_t b)
-{
-    if (g_npend == sizeof(g_pend))
-        if (emit_pending(0) != 0)
-            return;
-    g_pend[g_npend++] = b;
-}
-
 static void bus_pixels(const sl6806_color_t *src, uint32_t count)
 {
-    uint32_t i;
+    const int swap = g_cfg.swap_pixel_bytes;
 
     if (!g_ready)
         return;
 
     /* Nothing is flushed on the way out: the caller may be part way through
      * a rectangle whose rows are not contiguous, and only pixels_end() knows
-     * where the stream really finishes. */
-    if (g_cfg.swap_pixel_bytes) {
-        for (i = 0; i < count; i++) {
-            stage((uint8_t)(src[i] >> 8));
-            stage((uint8_t)src[i]);
+     * where the stream really finishes. The FIFO sends a word's low byte
+     * first, so a pixel stored byte-swapped leaves high byte first. */
+    while (count) {
+        uint32_t n = STREAM_BYTES / 2u - g_npend, i;
+
+        if (n == 0) {
+            if (emit_pending(0) != 0)
+                return;
+            continue;
         }
-    } else {
-        for (i = 0; i < count; i++) {
-            stage((uint8_t)src[i]);
-            stage((uint8_t)(src[i] >> 8));
-        }
+        if (n > count)
+            n = count;
+        if (swap)
+            for (i = 0; i < n; i++)
+                g_pend[g_npend + i] = (uint16_t)((src[i] >> 8) | (src[i] << 8));
+        else
+            for (i = 0; i < n; i++)
+                g_pend[g_npend + i] = src[i];
+        g_npend += n;
+        src += n;
+        count -= n;
     }
 }
 

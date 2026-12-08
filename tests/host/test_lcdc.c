@@ -79,7 +79,7 @@ static uint32_t padb_reg[PADB_SPAN / 4];
  * transaction ends with the transfer that ran with chip select released,
  * which is how this controller marks the end of a frame. */
 #define TXN_MAX   64
-#define TXN_BYTES 1024
+#define TXN_BYTES 4096
 
 static struct {
     uint8_t  data[TXN_BYTES];
@@ -94,6 +94,9 @@ static int      cur_open;
 /* The write FIFO. */
 static uint32_t fifo[8];
 static unsigned nfifo;
+/* Bytes a running transfer still takes from the FIFO (0x00821CC8's long
+ * write starts the transfer and feeds the FIFO after). */
+static unsigned stream_left;
 
 /* When 0 the model refuses to complete a transfer, which is how the timeout
  * path gets exercised. */
@@ -116,7 +119,7 @@ static void model_reset(void)
     memset(pada_reg, 0, sizeof(pada_reg));
     memset(padb_reg, 0, sizeof(padb_reg));
     memset(txn, 0, sizeof(txn));
-    ntxn = cur_len = nfifo = 0;
+    ntxn = cur_len = nfifo = stream_left = 0;
     cur_frame = cur_open = 0;
     model_completes = 1;
 }
@@ -148,6 +151,14 @@ static void close_txn(void)
     cur_len = 0;
 }
 
+static void finish_transfer(unsigned cs)
+{
+    if (!cs)
+        close_txn();
+    if (model_completes)
+        lcdc_reg[SL6806_LCDC_STATUS / 4] |= SL6806_LCDC_STAT_DONE;
+}
+
 /* One transfer, decoded the way the controller must: source from bits [3:2],
  * length from +0x28, chip select from bit 18. */
 static void model_transfer(void)
@@ -163,16 +174,28 @@ static void model_transfer(void)
         emit((uint8_t)lcdc_reg[SL6806_LCDC_CMD0 / 4]);
     } else if (mode == 2) {
         n = (lcdc_reg[SL6806_LCDC_LENGTH / 4] & 0xFFFFu) + 1u;
-        for (i = 0; i < n; i++)
+        for (i = 0; i < n && i < nfifo * 4u; i++)
             emit((uint8_t)(fifo[i / 4] >> ((i % 4) * 8)));
+        if (i < n) {
+            /* The rest arrives through the FIFO while this one runs. */
+            stream_left = n - i;
+            nfifo = 0;
+            return;
+        }
     }
     nfifo = 0;
+    finish_transfer(cs);
+}
 
-    if (!cs)
-        close_txn();
+/* A word pushed while a long transfer runs goes straight out. */
+static void model_stream_word(uint32_t w)
+{
+    unsigned k;
 
-    if (model_completes)
-        lcdc_reg[SL6806_LCDC_STATUS / 4] |= SL6806_LCDC_STAT_DONE;
+    for (k = 0; k < 4 && stream_left; k++, stream_left--)
+        emit((uint8_t)(w >> (k * 8)));
+    if (!stream_left)
+        finish_transfer((lcdc_reg[SL6806_LCDC_XFER / 4] >> 18) & 1u);
 }
 
 /* Map an address to its backing word, or NULL. */
@@ -214,6 +237,10 @@ void sl6806_mmio_write(uint32_t addr, uint32_t value)
     }
 
     if (addr == LCDC_BASE + SL6806_LCDC_FIFO_WR) {
+        if (stream_left) {
+            model_stream_word(value);
+            return;
+        }
         if (nfifo < sizeof(fifo) / sizeof(fifo[0]))
             fifo[nfifo++] = value;
         else {
@@ -481,39 +508,44 @@ static void test_long_stream(void)
           "last pixel wrong: %02X %02X", txn[2].data[130], txn[2].data[131]);
 }
 
+/* More pixels than one staged transfer (2 KiB): the stream is two long
+ * transfers in one transaction, with no byte lost or doubled at the seam. */
+static void test_stream_seam(void)
+{
+    extern const sl6806_dcs_panel_t sl6806_p20_panel;
+    static sl6806_color_t src[40 * 30];
+    unsigned i, bad = 0;
+
+    for (i = 0; i < 40 * 30; i++)
+        src[i] = (sl6806_color_t)(i * 7u);
+
+    CHECK(begin_clean() == 0, "begin failed");
+    sl6806_dcs_flush(&sl6806_p20_panel, 0, 0, 40, 30, src);
+
+    CHECK(ntxn == 3, "flush made %u transactions, want 3", ntxn);
+    CHECK(txn[2].len == 4u + 2400u, "pixel transaction is %u bytes, want %u",
+          txn[2].len, 4u + 2400u);
+    for (i = 0; i < 40 * 30; i++) {
+        uint16_t px = (uint16_t)(i * 7u);
+        if (txn[2].data[4 + 2 * i] != (uint8_t)(px >> 8) ||
+            txn[2].data[5 + 2 * i] != (uint8_t)px)
+            bad++;
+    }
+    CHECK(bad == 0, "%u pixels came out wrong", bad);
+}
+
 /*
- * Where a frame's 167 ms goes.
+ * A full frame's register traffic, counted exactly against the model.
  *
- * MEASURED ON HARDWARE, 2026-08-13, examples/PushRate on one P20 Player:
+ * MEASURED ON HARDWARE, 2026-08-13, examples/PushRate with the old 16-byte
+ * transfers: 8900 transfers and 167 ms a frame, with the controller never
+ * still busy when the CPU came back (0 busy_waits, 3 to 7 polls a
+ * completion), and 312 ns per LCDC register access. The crossings were the
+ * cost, so pixels now go out in long transfers fed to the FIFO while they
+ * run (send_stream): a fill check and a write per four bytes.
  *
- *   full 240x296 frame     167348 us    829 KiB/s   5 fps
- *   transfers              8900         0 timeouts, 0 busy_waits
- *   polls per completion   min 3, max 7
- *   one LCDC register read 312 ns  (~20 cycles), against 94 ns for the same
- *                          loop reading SRAM - so ~218 ns of that is the
- *                          crossing to the peripheral
- *
- * Two of those numbers together rule out the explanation everyone reaches for
- * first. `busy_waits == 0` says the controller was never still busy when the
- * CPU came back with the next transfer, and 3 polls minimum says it finished
- * within a few reads of being asked. The panel's clock is not the ceiling, so
- * raising the module clock cannot be the fix and DMA is not merely offloading
- * work the bus was going to spend anyway.
- *
- * What is left is the crossing itself, and this test counts it exactly - which
- * is the point of running the driver against a model. Multiply the count by
- * the measured 312 ns and compare against the 18.8 us per transfer that
- * 167348/8900 gives.
- *
- * The model completes every transfer on its first poll, so it counts one poll
- * read where the device took 3 to 7. That gap is the only known difference
- * between this count and the hardware's, and it is in the safe direction: the
- * count below is a floor.
- *
- * The CHECK is a ceiling, not a description. Anything that adds a register
- * access to this path multiplies by 8900, so a change that quietly puts one
- * more read-modify-write in a per-transfer helper costs about 5 ms a frame and
- * should have to say so here.
+ * The CHECKs are ceilings: anything that adds per-word work multiplies by
+ * 35520 words.
  */
 static void test_bus_traffic(void)
 {
@@ -537,13 +569,13 @@ static void test_bus_traffic(void)
     printf("  frame traffic: %lu transfers, %lu accesses "
            "(%lu reads + %lu writes), %lu per transfer\n",
            mmio_transfers, total, mmio_reads, mmio_writes, per);
-    printf("  at the measured 312 ns per access that is %lu ms of a %u ms "
-           "frame\n", total * 312ul / 1000000ul, 167u);
+    printf("  at the measured 312 ns per access that is %lu ms of register "
+           "traffic\n", total * 312ul / 1000000ul);
 
-    CHECK(mmio_transfers == 8900,
-          "full frame took %lu transfers, want 8900", mmio_transfers);
-    CHECK(per <= 40,
-          "%lu register accesses per transfer, ceiling is 40", per);
+    CHECK(mmio_transfers <= 100,
+          "full frame took %lu transfers, ceiling is 100", mmio_transfers);
+    CHECK(total <= 75000,
+          "full frame took %lu register accesses, ceiling is 75000", total);
 }
 
 static void test_no_swap(void)
@@ -654,6 +686,7 @@ int main(void)
     test_flush();
     test_flush_clipped();
     test_long_stream();
+    test_stream_seam();
     test_bus_traffic();
     test_no_swap();
     test_reset_pin();
