@@ -236,6 +236,10 @@ static void format_name(const uint8_t *raw, char *out)
  * during the call. */
 typedef int (*dir_visit_fn)(const uint8_t *d, void *ctx);
 
+/* The sector dir_walk's visitor is looking at: an entry `d` is at
+ * g_walk_lba, offset d - g_sector. */
+static uint32_t g_walk_lba;
+
 static int dir_walk(const sl6806_fat_t *fs, uint32_t dir_cluster,
                     dir_visit_fn visit, void *ctx)
 {
@@ -261,6 +265,7 @@ static int dir_walk(const sl6806_fat_t *fs, uint32_t dir_cluster,
             err = fat_read(fs, lba + s, g_sector);
             if (err != SL6806_FAT_OK)
                 return err;
+            g_walk_lba = lba + s;
 
             for (e = 0; e < SL6806_FAT_SECTOR / 32u; e++) {
                 const uint8_t *d = g_sector + e * 32u;
@@ -835,6 +840,25 @@ static int put_slot(const sl6806_fat_t *fs, sl6806_fat_write_fn write, void *ctx
     return write(lba, w_sector, ctx) ? SL6806_FAT_ERR_IO : SL6806_FAT_OK;
 }
 
+/* FAT32 keeps a free-cluster count and a hint; after a write both are stale. */
+static int mark_fsinfo_stale(const sl6806_fat_t *fs, sl6806_fat_write_fn write, void *ctx)
+{
+    if (fs->type == 32u && fs->fsinfo) {
+        uint32_t lba = fs->part_lba + fs->fsinfo;
+        int err = fat_read(fs, lba, w_sector);
+
+        if (err != SL6806_FAT_OK)
+            return err;
+        if (RD32(w_sector, 0) == 0x41615252u && RD32(w_sector, 484) == 0x61417272u) {
+            WR32(w_sector, 488, 0xFFFFFFFFu);
+            WR32(w_sector, 492, 0xFFFFFFFFu);
+            if (write(lba, w_sector, ctx))
+                return SL6806_FAT_ERR_IO;
+        }
+    }
+    return SL6806_FAT_OK;
+}
+
 int sl6806_fat_commit(const sl6806_fat_t *fs, sl6806_fat_write_fn write, void *ctx,
                       uint32_t dir_cluster, const char *name, const sl6806_fat_alloc_t *a)
 {
@@ -934,19 +958,105 @@ int sl6806_fat_commit(const sl6806_fat_t *fs, sl6806_fat_write_fn write, void *c
     if (err != SL6806_FAT_OK)
         return err;
 
-    /* FAT32 keeps a free-cluster count and a hint; both are now stale. */
-    if (fs->type == 32u && fs->fsinfo) {
-        uint32_t lba = fs->part_lba + fs->fsinfo;
+    return mark_fsinfo_stale(fs, write, ctx);
+}
 
-        err = fat_read(fs, lba, w_sector);
-        if (err != SL6806_FAT_OK)
-            return err;
-        if (RD32(w_sector, 0) == 0x41615252u && RD32(w_sector, 484) == 0x61417272u) {
-            WR32(w_sector, 488, 0xFFFFFFFFu);
-            WR32(w_sector, 492, 0xFFFFFFFFu);
+/* ------------------------------------------------------------------ */
+/* Replacing                                                           */
+/* ------------------------------------------------------------------ */
+
+struct place_ctx {
+    const char *name;
+    uint32_t lba, cluster;
+    unsigned off;
+    uint8_t attr;
+};
+
+static int place_entry(const uint8_t *d, const uint16_t *lfn, void *p)
+{
+    struct place_ctx *c = (struct place_ctx *)p;
+
+    if (!((lfn && match_utf16(c->name, lfn)) || match_short(c->name, d)))
+        return 0;
+    c->lba = g_walk_lba;
+    c->off = (unsigned)(d - g_sector);
+    c->attr = d[11];
+    c->cluster = ((uint32_t)RD16(d, 20) << 16) | RD16(d, 26);
+    return 1;
+}
+
+/* Marks the chain from `cluster` free in every FAT copy. */
+static int free_chain(const sl6806_fat_t *fs, sl6806_fat_write_fn write, void *ctx,
+                      uint32_t cluster)
+{
+    uint32_t per_sector = SL6806_FAT_SECTOR / fat_entry_bytes(fs);
+    uint32_t n = 0;
+
+    while (cluster >= 2u && cluster < fs->clusters + 2u) {
+        int32_t next = sl6806_fat_next_cluster(fs, cluster);
+        unsigned k;
+
+        if (next < 0)
+            return (int)next;
+        for (k = 0; k < fs->num_fats; k++) {
+            uint32_t lba = fs->fat_lba + k * fs->fat_sectors + cluster / per_sector;
+            uint32_t off = (cluster % per_sector) * fat_entry_bytes(fs);
+            int err = fat_read(fs, lba, w_sector);
+
+            if (err != SL6806_FAT_OK)
+                return err;
+            if (fs->type == 32u)
+                WR32(w_sector, off, RD32(w_sector, off) & 0xF0000000u);
+            else
+                WR16(w_sector, off, 0u);
             if (write(lba, w_sector, ctx))
                 return SL6806_FAT_ERR_IO;
         }
+        if (++n > fs->clusters)
+            return SL6806_FAT_ERR_PARAM;   /* a loop in the chain */
+        cluster = (uint32_t)next;
     }
     return SL6806_FAT_OK;
+}
+
+int sl6806_fat_replace(const sl6806_fat_t *fs, sl6806_fat_write_fn write, void *ctx,
+                       uint32_t dir_cluster, const char *name, const sl6806_fat_alloc_t *a)
+{
+    struct place_ctx c;
+    unsigned k;
+    int err;
+
+    if (!write || !name || !a || !*name)
+        return SL6806_FAT_ERR_PARAM;
+    c.name = name;
+    err = walk_long(fs, dir_cluster, place_entry, &c);
+    if (err == SL6806_FAT_ERR_END)
+        return sl6806_fat_commit(fs, write, ctx, dir_cluster, name, a);
+    if (err != 1)
+        return err;
+    if (c.attr & (SL6806_FAT_ATTR_DIR | SL6806_FAT_ATTR_READONLY |
+                  SL6806_FAT_ATTR_LABEL))
+        return SL6806_FAT_ERR_EXISTS;
+
+    for (k = 0; a->count && k < fs->num_fats; k++) {
+        err = write_chain(fs, write, ctx, k, a);
+        if (err != SL6806_FAT_OK)
+            return err;
+    }
+
+    /* The switch: one sector names the new chain instead of the old. */
+    err = fat_read(fs, c.lba, w_sector);
+    if (err != SL6806_FAT_OK)
+        return err;
+    WR16(w_sector, c.off + 20u, (a->first >> 16) & 0xFFFFu);
+    WR16(w_sector, c.off + 26u, a->first & 0xFFFFu);
+    WR32(w_sector, c.off + 28u, a->size);
+    w_sector[c.off + 11u] |= 0x20u;    /* archive: changed since a backup */
+    if (write(c.lba, w_sector, ctx))
+        return SL6806_FAT_ERR_IO;
+
+    err = free_chain(fs, write, ctx, c.cluster);
+    if (err != SL6806_FAT_OK)
+        return err;
+    return mark_fsinfo_stale(fs, write, ctx);
 }
