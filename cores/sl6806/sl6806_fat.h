@@ -9,11 +9,11 @@
  * file read, and it is the last layer between `sl6806_sd_read_block()` and
  * "read the filesystem".
  *
- * It is **read-only, and deliberately**. Writing to FAT means updating two
- * copies of the allocation table and a directory entry in the right order, and
- * getting that wrong on a card that is somebody's only copy of something is a
- * different class of mistake from a driver that does not work. Nothing here
- * writes a byte.
+ * It reads, and it creates new files - nothing else (WRITING, below). Writing
+ * to FAT means updating two copies of the allocation table and a directory
+ * entry in the right order, and getting that wrong on a card that is
+ * somebody's only copy of something is a different class of mistake from a
+ * driver that does not work: so existing files are never touched.
  *
  * =====================================================================
  *  IT DOES NOT KNOW ABOUT SD
@@ -35,9 +35,10 @@
  *   - an MBR partition table, or a boot sector at LBA 0 with no table;
  *   - FAT16 and FAT32, including the FAT32 root directory as a cluster
  *     chain and the FAT16 root as a fixed region;
- *   - 8.3 names. Long file names are skipped rather than assembled, and the
- *     short name is what you get - which is enough to find a file and read
- *     it, and honest about what it is doing.
+ *   - 8.3 names from sl6806_fat_readdir(), which skips long-name fragments;
+ *     sl6806_fat_find() looks a name up by its long name (UTF-8, including
+ *     Japanese) or its short one, and sl6806_fat_list() gives each entry with
+ *     its long name.
  *
  * FAT12 is refused rather than half-supported: its 12-bit entries straddle
  * sector boundaries, and no SD card is formatted that way.
@@ -64,7 +65,11 @@ enum {
     SL6806_FAT_ERR_NOFS  = -2,   /* no boot signature, or not FAT */
     SL6806_FAT_ERR_FAT12 = -3,   /* FAT12, refused */
     SL6806_FAT_ERR_PARAM = -4,   /* a BPB this code will not believe */
-    SL6806_FAT_ERR_END   = -5    /* no more directory entries */
+    SL6806_FAT_ERR_END   = -5,   /* no more directory entries */
+    SL6806_FAT_ERR_EXISTS = -6,  /* sl6806_fat_commit: the name is taken  */
+    SL6806_FAT_ERR_FULL  = -7,   /* no run of free clusters, or no room
+                                    for the entry in its directory       */
+    SL6806_FAT_ERR_NAME  = -8    /* a name FAT cannot hold                */
 };
 
 #define SL6806_FAT_SECTOR 512u
@@ -89,6 +94,7 @@ typedef struct {
     uint32_t clusters;            /* count of data clusters                */
 
     char     label[12];           /* from the BPB, trimmed; may be empty   */
+    uint16_t fsinfo;              /* FAT32: its sector in the volume, or 0 */
 } sl6806_fat_t;
 
 typedef struct {
@@ -125,6 +131,56 @@ uint32_t sl6806_fat_root(const sl6806_fat_t *fs);
  */
 int sl6806_fat_readdir(const sl6806_fat_t *fs, uint32_t dir_cluster,
                        unsigned index, sl6806_fat_entry_t *out);
+
+/*
+ * Find `name` (UTF-8, one path component) in a directory: an entry whose long
+ * name or 8.3 name equals it, ASCII letters compared without case, as FAT
+ * does. Returns SL6806_FAT_OK with `out` filled in, SL6806_FAT_ERR_END when
+ * no entry has the name, or an I/O error.
+ */
+int sl6806_fat_find(const sl6806_fat_t *fs, uint32_t dir_cluster,
+                    const char *name, sl6806_fat_entry_t *out);
+
+/*
+ * Every file and directory in a directory, in order, with its name: the long
+ * name in UTF-8 when it has one, else the 8.3 name. `fn` returning non-zero
+ * stops the walk. The name is only valid during the call. Returns
+ * SL6806_FAT_OK, or an I/O error.
+ */
+typedef int (*sl6806_fat_list_fn)(const char *name, const sl6806_fat_entry_t *e,
+                                  void *ctx);
+int sl6806_fat_list(const sl6806_fat_t *fs, uint32_t dir_cluster,
+                    sl6806_fat_list_fn fn, void *ctx);
+
+/*
+ * WRITING. Not "read-only, deliberately" any more, but narrow: a new file is
+ * created whole, in an order that cannot hurt what is already on the card.
+ *
+ *   1. sl6806_fat_alloc() picks a run of free clusters. Nothing is written.
+ *   2. The caller writes the data into it: sector `lba` onwards, in order.
+ *   3. sl6806_fat_commit() writes the chain into every copy of the FAT, then
+ *      the directory entry - long name and 8.3 name - and only then does the
+ *      file exist. FAT32's FSInfo free count is marked unknown.
+ *
+ * Cut the power before 3 and nothing changed; during 3, at worst clusters
+ * are marked used that no entry names (what a disk check reclaims). Files
+ * are never changed or deleted, and a directory never grows: a name that is
+ * taken, or a directory with no free slots left in its clusters, is refused.
+ */
+typedef int (*sl6806_fat_write_fn)(uint32_t lba, const void *buf, void *ctx);
+
+typedef struct {
+    uint32_t first;               /* first cluster, 0 for an empty file    */
+    uint32_t count;               /* clusters                              */
+    uint32_t size;                /* bytes                                 */
+    uint32_t lba;                 /* the first cluster's first sector      */
+} sl6806_fat_alloc_t;
+
+int sl6806_fat_alloc(const sl6806_fat_t *fs, uint32_t size,
+                     sl6806_fat_alloc_t *out);
+int sl6806_fat_commit(const sl6806_fat_t *fs, sl6806_fat_write_fn write,
+                      void *ctx, uint32_t dir_cluster, const char *name,
+                      const sl6806_fat_alloc_t *a);
 
 /*
  * Read `len` bytes from `offset` within a file. Returns the number of bytes

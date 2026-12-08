@@ -233,6 +233,7 @@ static int sd_check(uint32_t sta, uint32_t error_mask, int check_crc)
  * (the literal at 0x00004D80).
  */
 #define SD_R1_ERRORS 0xFDFFE008u
+#define SD_R1_READY  (1u << 8)     /* READY_FOR_DATA */
 
 static int sd_wait_r1(unsigned index)
 {
@@ -917,6 +918,92 @@ static int sd_read_at(uint32_t addr, void *buf)
         return err;
 
     return sd_drain((uint32_t *)buf);
+}
+
+/* [V] ROM 0x495E: CMD13 until R1 says ready for data, a millisecond apart. */
+static int sd_wait_ready(void)
+{
+    unsigned tries;
+    int err;
+
+    for (tries = 0; tries < 500u; tries++) {
+        err = sd_send(13, (uint32_t)g_card.rca << 16);
+        if (err == SL6806_SD_OK)
+            err = sd_wait_r1(13);
+        if (err != SL6806_SD_OK)
+            return err;
+        if (sl6806_mmio_read(SD(SL6806_SD_RESP0)) & SD_R1_READY)
+            return SL6806_SD_OK;
+        delay(1);
+    }
+    return SL6806_SD_ERR_DATA_TMOUT;
+}
+
+/* Waits for `bit` in STA (an error bit ends it first), or a timeout. */
+static int sd_wait_sta(uint32_t bit)
+{
+    uint32_t n, sta;
+
+    for (n = 0; n < SD_POLL_FIFO; n++) {
+        sta = sl6806_mmio_read(SD(SL6806_SD_STA));
+        if (sta & SL6806_SD_STA_ERRORS) {
+            sd_clear(SL6806_SD_STA_ERRORS);
+            return SL6806_SD_ERR_DATA;
+        }
+        if (sta & bit)
+            return SL6806_SD_OK;
+    }
+    return SL6806_SD_ERR_DATA_TMOUT;
+}
+
+/* [V] ROM 0x4850 (one block, polled) and 0x4900. */
+static int sd_write_at(uint32_t addr, const uint32_t *p)
+{
+    unsigned i;
+    uint32_t n;
+    int err;
+
+    sd_clear(SL6806_SD_STA_CLEAR_ALL);
+    sl6806_mmio_set(SD(SL6806_SD_DCTRL), SL6806_SD_DCTRL_WRITE | SL6806_SD_DCTRL_DATAEN);
+    sl6806_mmio_write(SD(SL6806_SD_DTIMER), SL6806_SD_DTIMER_DEFAULT);
+    sl6806_mmio_write(SD(SL6806_SD_BLKSIZE), SD_BLOCK_SIZE);
+    sl6806_mmio_write(SD(SL6806_SD_DLEN), SD_BLOCK_SIZE);
+
+    err = sd_send(24, addr);
+    if (err == SL6806_SD_OK)
+        err = sd_wait_r1(24);
+    for (i = 0; err == SL6806_SD_OK && i < SD_BLOCK_SIZE / 4u; i++) {
+        err = sd_wait_sta(SL6806_SD_STA_TXHALF);
+        if (err != SL6806_SD_OK)
+            break;
+        for (n = 0; sl6806_mmio_read(SD(SL6806_SD_STA2)) & SL6806_SD_STA2_TXFULL; n++)
+            if (n >= SD_POLL_FIFO) {
+                err = SL6806_SD_ERR_DATA_TMOUT;
+                break;
+            }
+        if (err == SL6806_SD_OK)
+            sl6806_mmio_write(SD(SL6806_SD_FIFO), p[i]);
+    }
+    if (err == SL6806_SD_OK)
+        err = sd_wait_sta(SL6806_SD_STA_DATAEND);
+    if (err == SL6806_SD_OK)
+        sd_clear(SL6806_SD_STA_DATAEND);
+
+    /* Reads leave the direction bit alone, so it goes back here. */
+    sl6806_mmio_clr(SD(SL6806_SD_DCTRL), SL6806_SD_DCTRL_WRITE);
+    if (err == SL6806_SD_OK)
+        err = sd_wait_ready();
+    return err;
+}
+
+int sl6806_sd_write_block(uint32_t lba, const void *buf)
+{
+    if (!g_ready)
+        return SL6806_SD_ERR_STATE;
+    if (!buf || ((uintptr_t)buf & 3u))
+        return SL6806_SD_ERR_STATE;
+    return sd_write_at((g_card.type == SL6806_SD_TYPE_SDHC) ? lba : (lba << 9),
+                       (const uint32_t *)buf);
 }
 
 int sl6806_sd_read_block(uint32_t lba, void *buf)
