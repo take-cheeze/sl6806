@@ -58,11 +58,11 @@
  *
  * WHAT IS NOT DONE HERE
  *
- * The vendor streams pixels with DMA and an interrupt. This driver polls and
- * pushes 16 bytes at a time, which is what the FIFO holds (the bootloader's
- * own short-write helper at 0x00821AA8 refuses anything longer). That is
- * roughly 8900 transfers for a full 240x296 frame. It is correct, it needs
- * no DMA driver, and it is the obvious thing to make faster later.
+ * The vendor streams pixels with DMA and an interrupt. This driver polls:
+ * commands and parameters go out a FIFO-load (16 bytes) at a time, the way
+ * the bootloader's short write at 0x00821AA8 does, and pixels in transfers of
+ * up to 2 KiB fed to the FIFO while they run, the way its long write at
+ * 0x00821CC8 does - about 70 transfers for a full 240x296 frame.
  *
  * The command-list/DMA path - descriptor to +0x88, then +0x80 and +0x84 - is
  * mapped below but not used. Its record format is documented at the bottom
@@ -163,6 +163,14 @@ extern "C" {
 
 /* [V] +0x28  bits [15:0] = length - 1, in bytes. */
 #define SL6806_LCDC_LENGTH     0x28
+
+/* [V] STATUS [16:8] is the write FIFO's fill in words. The bootloader's long
+ * write (0x00821CC8) starts the transfer first, then feeds +0x30 a word at a
+ * time whenever the fill is at most 358, so one transfer carries any length
+ * up to the 16-bit length field. */
+#define SL6806_LCDC_STAT_FILL_SHIFT 8
+#define SL6806_LCDC_STAT_FILL_MASK  0x1FFu
+#define SL6806_LCDC_FIFO_ROOM_AT    358u
 
 /* [V] +0x30 write FIFO, +0x34 read FIFO. Word wide, and the byte at the
  * bottom of a word goes out first - which is what makes the byte-swapped
