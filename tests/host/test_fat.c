@@ -97,6 +97,18 @@ static int card_read(uint32_t lba, void *buf, void *ctx)
     return 0;
 }
 
+static unsigned writes;
+
+static int card_write(uint32_t lba, const void *buf, void *ctx)
+{
+    (void)ctx;
+    if (lba >= CARD_SECTORS)
+        return -1;
+    writes++;
+    memcpy(sector(lba), buf, 512);
+    return 0;
+}
+
 /* A reader that always fails, to check errors propagate rather than being
  * mistaken for an empty directory. */
 static int dead_read(uint32_t lba, void *buf, void *ctx)
@@ -585,6 +597,60 @@ static void test_long_names(void)
     }
 }
 
+static void test_create(void)
+{
+    sl6806_fat_t fs;
+    sl6806_fat_entry_t e;
+    sl6806_fat_alloc_t a;
+    static uint8_t data[1536], back[1536];
+    unsigned i;
+    int32_t n;
+
+    printf("creating files\n");
+    build_fat32();
+    /* A used cluster in the way: the run must start after it. */
+    set_fat_entry(5, 0x0FFFFFFF);
+    for (i = 0; i < sizeof(data); i++)
+        data[i] = (uint8_t)(i * 13u + 1u);
+
+    CHECK(sl6806_fat_mount(&fs, card_read, NULL) == SL6806_FAT_OK, "it mounts");
+    CHECK(sl6806_fat_alloc(&fs, 1500, &a) == SL6806_FAT_OK, "three clusters found");
+    CHECK(a.count == 3u && a.first == 6u, "a run of 3 from cluster 6, past the used 5");
+    CHECK(a.lba == img.data_lba + 4u, "its first sector");
+    for (i = 0; i < 3u; i++)
+        card_write(a.lba + i, data + i * 512u, NULL);
+
+    writes = 0;
+    CHECK(sl6806_fat_commit(&fs, card_write, NULL, 2, "wio_bitmaps.bin", &a) == SL6806_FAT_OK,
+          "commit succeeds");
+    CHECK(writes > 0, "it wrote");
+    CHECK(sl6806_fat_find(&fs, 2, "wio_bitmaps.bin", &e) == SL6806_FAT_OK
+          && e.cluster == 6u && e.size == 1500u, "the long name finds it");
+    CHECK(strncmp(e.name, "WIOBIT~1.BIN", 12) == 0, "with an 8.3 alias");
+    CHECK(sl6806_fat_next_cluster(&fs, 6) == 7 && sl6806_fat_next_cluster(&fs, 7) == 8
+          && sl6806_fat_next_cluster(&fs, 8) == 0, "the chain is 6, 7, 8, end");
+    {
+        const uint8_t *f2 = sector(img.fat_lba + 1536u);
+        CHECK(f2[6 * 4] == 7 && f2[7 * 4] == 8 && f2[8 * 4] == 0xFF && f2[8 * 4 + 3] == 0x0F,
+              "the second FAT copy has the chain too");
+    }
+    n = sl6806_fat_read(&fs, e.cluster, 0, back, 1500);
+    CHECK(n == 1500 && memcmp(back, data, 1500) == 0, "the data reads back");
+    CHECK(sl6806_fat_find(&fs, 2, "last.txt", &e) == SL6806_FAT_OK && e.cluster == 10u,
+          "the entries before it are untouched");
+
+    CHECK(sl6806_fat_commit(&fs, card_write, NULL, 2, "WIO_BITMAPS.BIN", &a)
+          == SL6806_FAT_ERR_EXISTS, "a taken name is refused");
+
+    CHECK(sl6806_fat_alloc(&fs, 0, &a) == SL6806_FAT_OK && a.count == 0u, "an empty file");
+    CHECK(sl6806_fat_commit(&fs, card_write, NULL, 2, "空.txt", &a) == SL6806_FAT_OK,
+          "is committed with no chain");
+    CHECK(sl6806_fat_find(&fs, 2, "空.txt", &e) == SL6806_FAT_OK && e.size == 0u
+          && e.cluster == 0u, "and found");
+    CHECK(sl6806_fat_commit(&fs, card_write, NULL, 2, "a/b", &a) == SL6806_FAT_ERR_NAME,
+          "a slash is not a name");
+}
+
 int main(void)
 {
     printf("test_fat\n");
@@ -592,6 +658,7 @@ int main(void)
     test_fat16();
     test_fat32();
     test_long_names();
+    test_create();
     test_refusals();
 
     printf("%d checks, %d failures\n", checks, failures);
