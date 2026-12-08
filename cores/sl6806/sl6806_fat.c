@@ -9,6 +9,8 @@
 
 #include "sl6806_fat.h"
 
+#include <string.h>
+
 #define RD16(p, o) ((uint16_t)((p)[(o)] | ((uint16_t)(p)[(o) + 1] << 8)))
 #define RD32(p, o) ((uint32_t)((p)[(o)] | ((uint32_t)(p)[(o) + 1] << 8) \
                              | ((uint32_t)(p)[(o) + 2] << 16)           \
@@ -93,6 +95,7 @@ static int parse_bpb(sl6806_fat_t *fs, const uint8_t *s, uint32_t lba)
     fs->root_lba = lba + first_data - root_sectors;
     fs->data_lba = lba + first_data;
     fs->root_cluster = (fs->type == 32u) ? RD32(s, 44) : 0u;
+    fs->fsinfo = (fs->type == 32u) ? RD16(s, 48) : 0u;
 
     if (fs->type == 32u && fs->root_cluster < 2u)
         return SL6806_FAT_ERR_PARAM;
@@ -640,4 +643,310 @@ int32_t sl6806_fat_read(const sl6806_fat_t *fs, uint32_t cluster,
         }
     }
     return (int32_t)done;
+}
+
+/* ------------------------------------------------------------------ */
+/* Writing                                                             */
+/* ------------------------------------------------------------------ */
+
+#define WR16(p, o, v) do { (p)[(o)] = (uint8_t)(v); (p)[(o) + 1] = (uint8_t)((v) >> 8); } while (0)
+#define WR32(p, o, v) do { WR16(p, o, (v) & 0xFFFFu); WR16(p, (o) + 2, ((v) >> 16) & 0xFFFFu); } while (0)
+
+/* The write side's own sector: dir_walk and the FAT reads use g_sector. */
+static uint8_t w_sector[SL6806_FAT_SECTOR];
+
+static uint32_t fat_entry_bytes(const sl6806_fat_t *fs)
+{
+    return fs->type == 32u ? 4u : 2u;
+}
+
+int sl6806_fat_alloc(const sl6806_fat_t *fs, uint32_t size, sl6806_fat_alloc_t *out)
+{
+    uint32_t cluster_bytes, need, per_sector, run = 0, start = 0, c, lba = 0xFFFFFFFFu;
+    int err;
+
+    if (!out)
+        return SL6806_FAT_ERR_PARAM;
+    cluster_bytes = (uint32_t)fs->sectors_per_cluster * SL6806_FAT_SECTOR;
+    out->size = size;
+    out->first = out->count = out->lba = 0;
+    if (size == 0)
+        return SL6806_FAT_OK;
+    need = (uint32_t)(((uint64_t)size + cluster_bytes - 1u) / cluster_bytes);
+    per_sector = SL6806_FAT_SECTOR / fat_entry_bytes(fs);
+
+    for (c = 2; c < fs->clusters + 2u; c++) {
+        uint32_t s = fs->fat_lba + c / per_sector;
+        uint32_t off = (c % per_sector) * fat_entry_bytes(fs);
+        uint32_t v;
+
+        if (s != lba) {
+            err = fat_read(fs, s, w_sector);
+            if (err != SL6806_FAT_OK)
+                return err;
+            lba = s;
+        }
+        v = fs->type == 32u ? (RD32(w_sector, off) & 0x0FFFFFFFu) : RD16(w_sector, off);
+        if (v != 0) {
+            run = 0;
+            continue;
+        }
+        if (run++ == 0)
+            start = c;
+        if (run == need) {
+            out->first = start;
+            out->count = need;
+            out->lba = cluster_lba(fs, start);
+            return SL6806_FAT_OK;
+        }
+    }
+    return SL6806_FAT_ERR_FULL;
+}
+
+/* The chain first..first+count-1, in FAT copy `k`. */
+static int write_chain(const sl6806_fat_t *fs, sl6806_fat_write_fn write, void *ctx,
+                       unsigned k, const sl6806_fat_alloc_t *a)
+{
+    uint32_t per_sector = SL6806_FAT_SECTOR / fat_entry_bytes(fs);
+    uint32_t base = fs->fat_lba + k * fs->fat_sectors;
+    uint32_t c = a->first, last = a->first + a->count - 1u;
+    int err;
+
+    while (c <= last) {
+        uint32_t s = c / per_sector;
+        uint32_t end = (s + 1u) * per_sector;
+
+        err = fat_read(fs, base + s, w_sector);
+        if (err != SL6806_FAT_OK)
+            return err;
+        for (; c <= last && c < end; c++) {
+            uint32_t off = (c % per_sector) * fat_entry_bytes(fs);
+            uint32_t next = c == last ? (fs->type == 32u ? 0x0FFFFFFFu : 0xFFFFu) : c + 1u;
+
+            if (fs->type == 32u)
+                WR32(w_sector, off, (RD32(w_sector, off) & 0xF0000000u) | next);
+            else
+                WR16(w_sector, off, next);
+        }
+        if (write(base + s, w_sector, ctx))
+            return SL6806_FAT_ERR_IO;
+    }
+    return SL6806_FAT_OK;
+}
+
+/* "BASE~N.EXT" as 11 space-padded bytes: the name's ASCII letters and digits,
+ * upper-cased, six of the base and three of the extension after its last dot. */
+static void short_alias(const char *name, unsigned n, uint8_t *out)
+{
+    const char *dot = 0, *p;
+    unsigned i = 0, k;
+
+    for (p = name; *p; p++)
+        if (*p == '.')
+            dot = p;
+    memset(out, ' ', 11);
+    for (p = name; *p && p != dot && i < 6u; p++) {
+        char c = *p;
+
+        if (c >= 'a' && c <= 'z')
+            c = (char)(c - 32);
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+            out[i++] = (uint8_t)c;
+    }
+    if (i == 0)
+        out[i++] = '_';
+    out[i++] = '~';
+    out[i] = (uint8_t)('0' + n);
+    if (dot)
+        for (p = dot + 1, k = 8; *p && k < 11u; p++) {
+            char c = *p;
+
+            if (c >= 'a' && c <= 'z')
+                c = (char)(c - 32);
+            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                out[k++] = (uint8_t)c;
+        }
+}
+
+/* Where a free run of directory slots is, sector by sector. */
+#define MAX_SLOTS 21u                  /* 20 long-name fragments + the entry */
+
+struct slot_ctx {
+    unsigned need, run;
+    uint32_t lba[MAX_SLOTS];
+    uint16_t off[MAX_SLOTS];
+};
+
+static int find_slots(const sl6806_fat_t *fs, uint32_t dir_cluster, struct slot_ctx *c)
+{
+    uint32_t cluster = dir_cluster, lba, limit, s;
+    unsigned e;
+    int err;
+
+    if (dir_cluster == 0u && fs->type == 16u) {
+        lba = fs->root_lba;
+        limit = ((uint32_t)fs->root_entries * 32u + SL6806_FAT_SECTOR - 1u) / SL6806_FAT_SECTOR;
+    } else {
+        lba = cluster_lba(fs, cluster);
+        limit = fs->sectors_per_cluster;
+    }
+    c->run = 0;
+    for (;;) {
+        for (s = 0; s < limit; s++) {
+            err = fat_read(fs, lba + s, w_sector);
+            if (err != SL6806_FAT_OK)
+                return err;
+            for (e = 0; e < SL6806_FAT_SECTOR / 32u; e++) {
+                uint8_t first = w_sector[e * 32u];
+
+                if (first != 0x00 && first != 0xE5) {
+                    c->run = 0;
+                    continue;
+                }
+                c->lba[c->run] = lba + s;
+                c->off[c->run] = (uint16_t)(e * 32u);
+                if (++c->run == c->need)
+                    return SL6806_FAT_OK;
+            }
+        }
+        if (dir_cluster == 0u && fs->type == 16u)
+            return SL6806_FAT_ERR_FULL;
+        {
+            int32_t next = sl6806_fat_next_cluster(fs, cluster);
+
+            if (next < 0)
+                return (int)next;
+            if (next == 0)
+                return SL6806_FAT_ERR_FULL;
+            cluster = (uint32_t)next;
+            lba = cluster_lba(fs, cluster);
+        }
+    }
+}
+
+static int put_slot(const sl6806_fat_t *fs, sl6806_fat_write_fn write, void *ctx,
+                    uint32_t lba, unsigned off, const uint8_t *d)
+{
+    int err = fat_read(fs, lba, w_sector);
+
+    if (err != SL6806_FAT_OK)
+        return err;
+    memcpy(w_sector + off, d, 32);
+    return write(lba, w_sector, ctx) ? SL6806_FAT_ERR_IO : SL6806_FAT_OK;
+}
+
+int sl6806_fat_commit(const sl6806_fat_t *fs, sl6806_fat_write_fn write, void *ctx,
+                      uint32_t dir_cluster, const char *name, const sl6806_fat_alloc_t *a)
+{
+    static const uint8_t at[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+    static uint16_t u[LFN_UNITS + 1u];
+    static struct slot_ctx slots;
+    sl6806_fat_entry_t e;
+    uint8_t alias[11], d[32], sum;
+    unsigned n = 0, frags, i, k, try;
+    const char *p = name;
+    int err;
+
+    if (!write || !name || !a || !*name)
+        return SL6806_FAT_ERR_PARAM;
+
+    /* The long name as UTF-16. */
+    while (*p) {
+        uint32_t c = utf8_next(&p);
+
+        if (c == 0xFFFFFFFFu || c < 0x20u || c == '/' || c == '\\')
+            return SL6806_FAT_ERR_NAME;
+        if (c >= 0x10000u) {
+            if (n + 2u > LFN_UNITS)
+                return SL6806_FAT_ERR_NAME;
+            u[n++] = (uint16_t)(0xD800u + ((c - 0x10000u) >> 10));
+            u[n++] = (uint16_t)(0xDC00u + ((c - 0x10000u) & 0x3FFu));
+        } else {
+            if (n + 1u > LFN_UNITS)
+                return SL6806_FAT_ERR_NAME;
+            u[n++] = (uint16_t)c;
+        }
+    }
+    u[n] = 0;
+
+    err = sl6806_fat_find(fs, dir_cluster, name, &e);
+    if (err == SL6806_FAT_OK)
+        return SL6806_FAT_ERR_EXISTS;
+    if (err != SL6806_FAT_ERR_END)
+        return err;
+
+    /* An 8.3 alias no entry has. */
+    for (try = 1; ; try++) {
+        char shown[13];
+
+        if (try > 9u)
+            return SL6806_FAT_ERR_EXISTS;
+        short_alias(name, try, alias);
+        format_name(alias, shown);
+        err = sl6806_fat_find(fs, dir_cluster, shown, &e);
+        if (err == SL6806_FAT_ERR_END)
+            break;
+        if (err != SL6806_FAT_OK)
+            return err;
+    }
+    sum = short_sum(alias);
+
+    frags = (n + 12u) / 13u;
+    slots.need = frags + 1u;
+    err = find_slots(fs, dir_cluster, &slots);
+    if (err != SL6806_FAT_OK)
+        return err;
+
+    for (k = 0; a->count && k < fs->num_fats; k++) {
+        err = write_chain(fs, write, ctx, k, a);
+        if (err != SL6806_FAT_OK)
+            return err;
+    }
+
+    /* Fragments last first, then the entry: until it is down there is no file. */
+    for (i = 0; i < frags; i++) {
+        unsigned ord = frags - i, j;
+
+        memset(d, 0, sizeof(d));
+        d[0] = (uint8_t)(ord | (i == 0 ? 0x40u : 0u));
+        d[11] = SL6806_FAT_ATTR_LFN;
+        d[13] = sum;
+        for (j = 0; j < 13u; j++) {
+            unsigned idx = (ord - 1u) * 13u + j;
+            uint16_t v = idx < n ? u[idx] : idx == n ? 0u : 0xFFFFu;
+
+            WR16(d, at[j], v);
+        }
+        err = put_slot(fs, write, ctx, slots.lba[i], slots.off[i], d);
+        if (err != SL6806_FAT_OK)
+            return err;
+    }
+    memset(d, 0, sizeof(d));
+    memcpy(d, alias, 11);
+    d[11] = 0x20;                      /* archive */
+    WR16(d, 16, 0x2821u);              /* created 2000-01-01: there is no clock */
+    WR16(d, 18, 0x2821u);
+    WR16(d, 24, 0x2821u);
+    WR16(d, 20, (a->first >> 16) & 0xFFFFu);
+    WR16(d, 26, a->first & 0xFFFFu);
+    WR32(d, 28, a->size);
+    err = put_slot(fs, write, ctx, slots.lba[frags], slots.off[frags], d);
+    if (err != SL6806_FAT_OK)
+        return err;
+
+    /* FAT32 keeps a free-cluster count and a hint; both are now stale. */
+    if (fs->type == 32u && fs->fsinfo) {
+        uint32_t lba = fs->part_lba + fs->fsinfo;
+
+        err = fat_read(fs, lba, w_sector);
+        if (err != SL6806_FAT_OK)
+            return err;
+        if (RD32(w_sector, 0) == 0x41615252u && RD32(w_sector, 484) == 0x61417272u) {
+            WR32(w_sector, 488, 0xFFFFFFFFu);
+            WR32(w_sector, 492, 0xFFFFFFFFu);
+            if (write(lba, w_sector, ctx))
+                return SL6806_FAT_ERR_IO;
+        }
+    }
+    return SL6806_FAT_OK;
 }
