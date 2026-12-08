@@ -9,11 +9,13 @@
  * file read, and it is the last layer between `sl6806_sd_read_block()` and
  * "read the filesystem".
  *
- * It reads, and it creates new files - nothing else (WRITING, below). Writing
+ * It reads, creates new files and replaces a file whole - nothing else
+ * (WRITING and REPLACING, below). Writing
  * to FAT means updating two copies of the allocation table and a directory
  * entry in the right order, and getting that wrong on a card that is
  * somebody's only copy of something is a different class of mistake from a
- * driver that does not work: so existing files are never touched.
+ * driver that does not work: so an existing file is only ever switched to a
+ * whole new copy, never written in place.
  *
  * =====================================================================
  *  IT DOES NOT KNOW ABOUT SD
@@ -163,9 +165,9 @@ int sl6806_fat_list(const sl6806_fat_t *fs, uint32_t dir_cluster,
  *      file exist. FAT32's FSInfo free count is marked unknown.
  *
  * Cut the power before 3 and nothing changed; during 3, at worst clusters
- * are marked used that no entry names (what a disk check reclaims). Files
- * are never changed or deleted, and a directory never grows: a name that is
- * taken, or a directory with no free slots left in its clusters, is refused.
+ * are marked used that no entry names (what a disk check reclaims). A
+ * directory never grows: a name that is taken, or a directory with no free
+ * slots left in its clusters, is refused (but see REPLACING).
  */
 typedef int (*sl6806_fat_write_fn)(uint32_t lba, const void *buf, void *ctx);
 
@@ -181,6 +183,20 @@ int sl6806_fat_alloc(const sl6806_fat_t *fs, uint32_t size,
 int sl6806_fat_commit(const sl6806_fat_t *fs, sl6806_fat_write_fn write,
                       void *ctx, uint32_t dir_cluster, const char *name,
                       const sl6806_fat_alloc_t *a);
+
+/*
+ * REPLACING: sl6806_fat_commit() for a name that may be taken - a save
+ * written over the last one. The new data goes into its own clusters first
+ * (steps 1 and 2 above); then the new chain goes into every FAT copy, then one
+ * directory sector write points the entry at it (cluster, size), and only
+ * then is the old chain freed. A power cut leaves the old file or the new one
+ * whole, at worst with clusters no entry names. A name that is not there is
+ * created (sl6806_fat_commit); a directory, label or read-only file is
+ * refused with SL6806_FAT_ERR_EXISTS.
+ */
+int sl6806_fat_replace(const sl6806_fat_t *fs, sl6806_fat_write_fn write,
+                       void *ctx, uint32_t dir_cluster, const char *name,
+                       const sl6806_fat_alloc_t *a);
 
 /*
  * Read `len` bytes from `offset` within a file. Returns the number of bytes
