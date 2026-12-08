@@ -227,16 +227,19 @@ static void format_name(const uint8_t *raw, char *out)
     out[n] = 0;
 }
 
-int sl6806_fat_readdir(const sl6806_fat_t *fs, uint32_t dir_cluster,
-                       unsigned index, sl6806_fat_entry_t *out)
+/* Calls `visit` with each raw 32-byte entry of a directory, in order, until it
+ * returns non-zero (that value is returned) or the directory ends
+ * (SL6806_FAT_ERR_END). The entry points into g_sector: it is valid only
+ * during the call. */
+typedef int (*dir_visit_fn)(const uint8_t *d, void *ctx);
+
+static int dir_walk(const sl6806_fat_t *fs, uint32_t dir_cluster,
+                    dir_visit_fn visit, void *ctx)
 {
     uint32_t cluster = dir_cluster;
     uint32_t lba, limit;
-    unsigned seen = 0, s, e;
+    unsigned s, e;
     int err;
-
-    if (!out)
-        return SL6806_FAT_ERR_PARAM;
 
     /* FAT16's root is a flat run of sectors; everything else is a chain. */
     if (dir_cluster == 0u && fs->type == 16u) {
@@ -258,25 +261,12 @@ int sl6806_fat_readdir(const sl6806_fat_t *fs, uint32_t dir_cluster,
 
             for (e = 0; e < SL6806_FAT_SECTOR / 32u; e++) {
                 const uint8_t *d = g_sector + e * 32u;
-                uint8_t attr = d[11];
 
                 if (d[0] == 0x00)
                     return SL6806_FAT_ERR_END;   /* no entry ever follows */
-                if (d[0] == 0xE5)
-                    continue;                    /* deleted */
-                if ((attr & SL6806_FAT_ATTR_LFN) == SL6806_FAT_ATTR_LFN)
-                    continue;                    /* a long-name fragment */
-                if (attr & SL6806_FAT_ATTR_LABEL)
-                    continue;                    /* the volume label */
-
-                if (seen++ != index)
-                    continue;
-
-                format_name(d, out->name);
-                out->attr = attr;
-                out->size = RD32(d, 28);
-                out->cluster = ((uint32_t)RD16(d, 20) << 16) | RD16(d, 26);
-                return SL6806_FAT_OK;
+                err = visit(d, ctx);
+                if (err)
+                    return err;
             }
         }
 
@@ -295,6 +285,200 @@ int sl6806_fat_readdir(const sl6806_fat_t *fs, uint32_t dir_cluster,
             lba = cluster_lba(fs, cluster);
         }
     }
+}
+
+static void fill_entry(const uint8_t *d, sl6806_fat_entry_t *out)
+{
+    format_name(d, out->name);
+    out->attr = d[11];
+    out->size = RD32(d, 28);
+    out->cluster = ((uint32_t)RD16(d, 20) << 16) | RD16(d, 26);
+}
+
+/* A file or directory, not a deleted slot, a long-name fragment or the label. */
+static int is_entry(const uint8_t *d)
+{
+    return d[0] != 0xE5 && (d[11] & SL6806_FAT_ATTR_LFN) != SL6806_FAT_ATTR_LFN
+        && !(d[11] & SL6806_FAT_ATTR_LABEL);
+}
+
+struct readdir_ctx {
+    unsigned index, seen;
+    sl6806_fat_entry_t *out;
+};
+
+static int readdir_visit(const uint8_t *d, void *p)
+{
+    struct readdir_ctx *c = (struct readdir_ctx *)p;
+
+    if (!is_entry(d) || c->seen++ != c->index)
+        return 0;
+    fill_entry(d, c->out);
+    return 1;
+}
+
+int sl6806_fat_readdir(const sl6806_fat_t *fs, uint32_t dir_cluster,
+                       unsigned index, sl6806_fat_entry_t *out)
+{
+    struct readdir_ctx c;
+    int err;
+
+    if (!out)
+        return SL6806_FAT_ERR_PARAM;
+    c.index = index;
+    c.seen = 0;
+    c.out = out;
+    err = dir_walk(fs, dir_cluster, readdir_visit, &c);
+    return err == 1 ? SL6806_FAT_OK : err;
+}
+
+/* ------------------------------------------------------------------ */
+/* Finding a name: long names                                          */
+/* ------------------------------------------------------------------ */
+
+/* A long name is up to 20 fragments of 13 UTF-16 units, stored last fragment
+ * first, each carrying the checksum of the short entry they belong to. */
+#define LFN_UNITS 260u
+
+struct find_ctx {
+    const char *name;
+    sl6806_fat_entry_t *out;
+    uint16_t lfn[LFN_UNITS + 1u];
+    uint8_t expect;                    /* next ordinal wanted, 0 = none open */
+    uint8_t sum;
+    int valid;                         /* lfn holds a whole long name */
+};
+
+static uint8_t short_sum(const uint8_t *d)
+{
+    uint8_t sum = 0;
+    unsigned i;
+
+    for (i = 0; i < 11u; i++)
+        sum = (uint8_t)(((sum & 1u) ? 0x80u : 0u) + (sum >> 1) + d[i]);
+    return sum;
+}
+
+static uint32_t fold(uint32_t c)
+{
+    return (c >= 'a' && c <= 'z') ? c - 32u : c;
+}
+
+/* The next code point of UTF-8 `*s`, advancing it; 0xFFFFFFFF if malformed. */
+static uint32_t utf8_next(const char **s)
+{
+    const uint8_t *p = (const uint8_t *)*s;
+    uint32_t c = *p++;
+    int more = c < 0x80u ? 0 : (c & 0xE0u) == 0xC0u ? 1
+             : (c & 0xF0u) == 0xE0u ? 2 : (c & 0xF8u) == 0xF0u ? 3 : -1;
+
+    if (more < 0)
+        return 0xFFFFFFFFu;
+    if (more)
+        c &= 0x3Fu >> more;
+    for (; more > 0; --more) {
+        if ((*p & 0xC0u) != 0x80u)
+            return 0xFFFFFFFFu;
+        c = (c << 6) | (*p++ & 0x3Fu);
+    }
+    *s = (const char *)p;
+    return c;
+}
+
+/* Does the UTF-8 `name` equal the UTF-16 `u` (NUL-terminated), ASCII letters
+ * compared without case as FAT does? */
+static int match_utf16(const char *name, const uint16_t *u)
+{
+    while (*name) {
+        uint32_t a = utf8_next(&name), b = *u++;
+
+        if (b >= 0xD800u && b < 0xDC00u && *u >= 0xDC00u && *u < 0xE000u)
+            b = 0x10000u + ((b - 0xD800u) << 10) + (*u++ - 0xDC00u);
+        if (b == 0 || fold(a) != fold(b))
+            return 0;
+    }
+    return *u == 0;
+}
+
+static int match_short(const char *name, const uint8_t *d)
+{
+    char n83[13];
+    unsigned i;
+
+    format_name(d, n83);
+    if (n83[0] == 0x05)
+        n83[0] = (char)0xE5;           /* 0xE5 as a first byte is stored so */
+    for (i = 0; n83[i]; i++)
+        if (fold((uint8_t)name[i]) != fold((uint8_t)n83[i]))
+            return 0;
+    return name[i] == 0;
+}
+
+static int find_visit(const uint8_t *d, void *p)
+{
+    struct find_ctx *c = (struct find_ctx *)p;
+
+    if (d[0] == 0xE5) {
+        c->expect = 0;
+        c->valid = 0;
+        return 0;
+    }
+    if ((d[11] & SL6806_FAT_ATTR_LFN) == SL6806_FAT_ATTR_LFN) {
+        static const uint8_t at[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+        unsigned ord = d[0] & 0x1Fu, i;
+
+        c->valid = 0;
+        if (d[0] & 0x40u) {            /* the last fragment comes first */
+            if (ord == 0 || ord > LFN_UNITS / 13u) {
+                c->expect = 0;
+                return 0;
+            }
+            c->lfn[ord * 13u] = 0;
+            c->sum = d[13];
+        } else if (ord != c->expect || d[13] != c->sum) {
+            c->expect = 0;             /* an orphan: ignore the chain */
+            return 0;
+        }
+        for (i = 0; i < 13u; i++)
+            c->lfn[(ord - 1u) * 13u + i] = RD16(d, at[i]);
+        c->expect = (uint8_t)(ord - 1u);
+        if (ord == 1u)
+            c->valid = 1;
+        return 0;
+    }
+    if (d[11] & SL6806_FAT_ATTR_LABEL) {
+        c->expect = 0;
+        c->valid = 0;
+        return 0;
+    }
+    {
+        /* The name ends at its first NUL; padding after it is 0xFFFF. */
+        int hit = (c->valid && c->sum == short_sum(d) && match_utf16(c->name, c->lfn))
+                || match_short(c->name, d);
+
+        c->expect = 0;
+        c->valid = 0;
+        if (!hit)
+            return 0;
+    }
+    fill_entry(d, c->out);
+    return 1;
+}
+
+int sl6806_fat_find(const sl6806_fat_t *fs, uint32_t dir_cluster,
+                    const char *name, sl6806_fat_entry_t *out)
+{
+    static struct find_ctx c;          /* 0.5 KiB: off the caller's stack */
+    int err;
+
+    if (!name || !out)
+        return SL6806_FAT_ERR_PARAM;
+    c.name = name;
+    c.out = out;
+    c.expect = 0;
+    c.valid = 0;
+    err = dir_walk(fs, dir_cluster, find_visit, &c);
+    return err == 1 ? SL6806_FAT_OK : err;
 }
 
 /* ------------------------------------------------------------------ */

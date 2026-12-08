@@ -164,6 +164,58 @@ static void put_entry(uint32_t lba, unsigned slot, const char *name83,
     put32(d, 28, size);
 }
 
+/* The checksum a long name's fragments carry: of the 11-byte short name. */
+static uint8_t lfn_sum(const char *name83)
+{
+    uint8_t sum = 0;
+    unsigned i;
+
+    for (i = 0; i < 11u; i++)
+        sum = (uint8_t)(((sum & 1u) ? 0x80u : 0u) + (sum >> 1) + (uint8_t)name83[i]);
+    return sum;
+}
+
+/* Writes `name` (UTF-16, `n` units) as long-name fragments from directory slot
+ * `*slot` of the chain `lbas` (one sector per cluster), last fragment first as
+ * FAT stores them, then the short entry. `sum_of` is the short name the
+ * fragments claim (a wrong one makes orphans). */
+static void put_long(const uint32_t *lbas, unsigned *slot, const uint16_t *name,
+                     unsigned n, const char *name83, const char *sum_of,
+                     uint8_t attr, uint32_t cluster, uint32_t size)
+{
+    static const uint8_t at[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+    unsigned frags = (n + 12u) / 13u, f, i;
+
+    for (f = frags; f >= 1u; f--) {
+        uint8_t *d = sector(lbas[*slot / 16u]) + (*slot % 16u) * 32u;
+
+        memset(d, 0, 32);
+        d[0] = (uint8_t)(f | (f == frags ? 0x40u : 0u));
+        d[11] = SL6806_FAT_ATTR_LFN;
+        d[13] = lfn_sum(sum_of);
+        for (i = 0; i < 13u; i++) {
+            unsigned k = (f - 1u) * 13u + i;
+            uint16_t u = k < n ? name[k] : k == n ? 0u : 0xFFFFu;
+
+            put16(d, at[i], u);
+        }
+        ++*slot;
+    }
+    put_entry(lbas[*slot / 16u], *slot % 16u, name83, attr, cluster, size);
+    ++*slot;
+}
+
+static unsigned ascii16(const char *a, uint16_t *out)
+{
+    unsigned n = 0;
+
+    while (a[n]) {
+        out[n] = (uint8_t)a[n];
+        n++;
+    }
+    return n;
+}
+
 /*
  * Build a FAT16 volume inside an MBR partition.
  *
@@ -426,12 +478,81 @@ static void test_refusals(void)
           "and so is one that fails later, rather than END");
 }
 
+static void test_long_names(void)
+{
+    /* タイトル画面.png, and a name with a character outside the BMP. */
+    static const uint16_t jp[] = { 0x30BF, 0x30A4, 0x30C8, 0x30EB, 0x753B, 0x9762,
+                                   '.', 'p', 'n', 'g' };
+    static const uint16_t astral[] = { 0xD83D, 0xDE00, '.', 't', 'x', 't' };
+    uint16_t u[64];
+    uint32_t chain[2];
+    unsigned slot = 0, n;
+    sl6806_fat_t fs;
+    sl6806_fat_entry_t e;
+
+    printf("long names\n");
+    build_fat32();
+    /* A directory in clusters 20 -> 21, so a name can straddle the two. */
+    set_fat_entry(20, 21);
+    set_fat_entry(21, 0x0FFFFFFF);
+    chain[0] = cluster_lba(20);
+    chain[1] = cluster_lba(21);
+
+    put_long(chain, &slot, jp, 10, "TITLE~1 PNG", "TITLE~1 PNG", 0, 30, 1234);
+    /* An orphan: its checksum belongs to another short name. */
+    n = ascii16("Orphaned.txt", u);
+    put_long(chain, &slot, u, n, "ORPHAN~1TXT", "SOMEONE ELS", 0, 31, 1);
+    put_long(chain, &slot, astral, 6, "SMILE~1 TXT", "SMILE~1 TXT", 0, 32, 2);
+    put_entry(chain[0], slot % 16u, "DELETED TXT", 0, 33, 3);
+    sector(chain[0])[(slot % 16u) * 32u] = 0xE5;
+    slot++;
+    /* 31 units: three fragments, and they straddle the two clusters. */
+    while (slot < 14u) {
+        put_entry(chain[slot / 16u], slot % 16u, "PAD     BIN", 0, 0, 0);
+        slot++;
+    }
+    n = ascii16("CharSet_hero_walking_long.png", u);
+    put_long(chain, &slot, u, n, "CHARSE~1PNG", "CHARSE~1PNG", 0, 34, 77);
+    /* Exactly 13 units: one fragment with no NUL. */
+    n = ascii16("ExactlyThirt.", u);
+    put_long(chain, &slot, u, n, "EXACTL~1   ", "EXACTL~1   ", 0, 35, 13);
+
+    CHECK(sl6806_fat_mount(&fs, card_read, NULL) == SL6806_FAT_OK, "it mounts");
+    CHECK(sl6806_fat_find(&fs, 20, "タイトル画面.png", &e) == SL6806_FAT_OK
+          && e.cluster == 30u && e.size == 1234u, "a Japanese long name");
+    CHECK(sl6806_fat_find(&fs, 20, "タイトル画面.PNG", &e) == SL6806_FAT_OK,
+          "ASCII letters compare without case");
+    CHECK(sl6806_fat_find(&fs, 20, "title~1.png", &e) == SL6806_FAT_OK
+          && e.cluster == 30u, "the short name still finds it");
+    CHECK(sl6806_fat_find(&fs, 20, "タイトル画面", &e) == SL6806_FAT_ERR_END,
+          "a prefix is not a match");
+    CHECK(sl6806_fat_find(&fs, 20, "Orphaned.txt", &e) == SL6806_FAT_ERR_END,
+          "fragments with another entry's checksum are ignored");
+    CHECK(sl6806_fat_find(&fs, 20, "orphan~1.txt", &e) == SL6806_FAT_OK
+          && e.cluster == 31u, "but the short entry is still there");
+    CHECK(sl6806_fat_find(&fs, 20, "\xF0\x9F\x98\x80.txt", &e) == SL6806_FAT_OK
+          && e.cluster == 32u, "a surrogate pair");
+    CHECK(sl6806_fat_find(&fs, 20, "deleted.txt", &e) == SL6806_FAT_ERR_END,
+          "a deleted entry is not found");
+    CHECK(sl6806_fat_find(&fs, 20, "charset_hero_walking_long.png", &e) == SL6806_FAT_OK
+          && e.cluster == 34u && e.size == 77u, "a name across clusters");
+    CHECK(sl6806_fat_find(&fs, 20, "ExactlyThirt.", &e) == SL6806_FAT_OK
+          && e.cluster == 35u, "a 13-unit name with no terminator");
+    CHECK(sl6806_fat_find(&fs, 20, "\xFF", &e) == SL6806_FAT_ERR_END,
+          "malformed UTF-8 matches nothing");
+    CHECK(sl6806_fat_find(&fs, 2, "last.txt", &e) == SL6806_FAT_OK && e.cluster == 10u,
+          "an 8.3-only entry in the root");
+    CHECK(sl6806_fat_readdir(&fs, 20, 0, &e) == SL6806_FAT_OK
+          && strcmp(e.name, "TITLE~1.PNG") == 0, "readdir still gives short names");
+}
+
 int main(void)
 {
     printf("test_fat\n");
 
     test_fat16();
     test_fat32();
+    test_long_names();
     test_refusals();
 
     printf("%d checks, %d failures\n", checks, failures);
