@@ -166,6 +166,9 @@ typedef struct {
 #define SYSTICK_CTRL_CLKSOURCE  (1u << 2)
 #define SYSTICK_CTRL_COUNTFLAG  (1u << 16)
 
+#define SCB_ICSR_PENDSTSET      (1u << 26)
+#define SCB_ICSR_PENDSTCLR      (1u << 25)
+
 #define DWT_CTRL_CYCCNTENA      (1u << 0)
 #define COREDEBUG_DEMCR_TRCENA  (1u << 24)
 

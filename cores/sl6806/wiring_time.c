@@ -77,6 +77,11 @@ static uint32_t last_raw;       /* previous raw up-count */
 static uint64_t cycle_acc;      /* accumulated cycles */
 static uint8_t  time_ready;
 static uint32_t probe_raw;      /* what the counter read during the probe */
+/* TICK_MODE (sl6806_time_tick_mode): SysTick interrupts every tick_period
+ * cycles and the handler adds them to tick_hi; 0 = the free-running 24-bit
+ * fallback. */
+static uint32_t tick_period;
+static volatile uint32_t tick_hi;
 
 __attribute__((weak)) void sl6806_no_clock(void)
 {
@@ -102,6 +107,23 @@ __attribute__((weak)) void sl6806_no_clock(void)
 /* Read the hardware counter as an up-counter. */
 static inline uint32_t read_raw(void)
 {
+    if (tick_period) {
+        uint32_t h, v1, v2;
+        int wrapped;
+
+        /* A wrap the handler has not counted yet - pending with interrupts
+         * off, or between the two reads - shows as PENDSTSET or as the
+         * down-counter having gone up. Retry if the handler ran meanwhile. */
+        do {
+            h = tick_hi;
+            v1 = SysTick->VAL;
+            wrapped = (SCB->ICSR & SCB_ICSR_PENDSTSET) != 0;
+            v2 = SysTick->VAL;
+            if (v2 > v1)
+                wrapped = 1;
+        } while (h != tick_hi);
+        return h + (wrapped ? tick_period : 0u) + (tick_period - 1u - v2);
+    }
     if (tick_mask == 0xFFFFFFFFu)
         return DWT->CYCCNT;
     if (tick_mask == 0u)
@@ -185,6 +207,39 @@ void sl6806_time_init(void)
      * belongs next to the banner, not buried later in the output. */
     if (!tick_mask)
         sl6806_no_clock();
+}
+
+int sl6806_time_tick_mode(uint32_t period)
+{
+    uint32_t pm;
+
+    if (!time_ready)
+        sl6806_time_init();
+    if (!tick_mask || period < 2u || period > 0x01000000u)
+        return -1;
+
+    pm = sl6806_irq_save();
+    if (tick_mask != 0xFFFFFFFFu) {
+        /* The 24-bit fallback is the time source: carry the count over. */
+        uint32_t now = read_raw();
+        cycle_acc += (uint64_t)((now - last_raw) & tick_mask);
+        tick_hi = 0;
+        tick_period = period;
+        tick_mask = 0xFFFFFFFFu;
+        last_raw = 0;
+    }
+    SysTick->CTRL = 0;
+    SysTick->LOAD = period - 1u;
+    SysTick->VAL = 0;
+    SCB->ICSR = SCB_ICSR_PENDSTCLR;
+    SysTick->CTRL = SYSTICK_CTRL_ENABLE | SYSTICK_CTRL_CLKSOURCE | SYSTICK_CTRL_TICKINT;
+    sl6806_irq_restore(pm);
+    return 0;
+}
+
+void sl6806_time_tick(void)
+{
+    tick_hi += tick_period;
 }
 
 uint32_t sl6806_tick_mask(void)

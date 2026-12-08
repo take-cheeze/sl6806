@@ -21,6 +21,17 @@ uint64_t sl6806_cycles(void);
  * to. */
 uint32_t sl6806_tick_mask(void);
 
+/*
+ * TICK_MODE: SysTick interrupts every `period` cycles (2..2^24), for a
+ * sampling profiler. The vector table is the mask ROM's, so the caller
+ * installs its own SysTick handler first (a RAM copy of the table, VTOR
+ * pointed at it), and that handler must call sl6806_time_tick() once per
+ * interrupt: when SysTick is the time source, millis() counts the
+ * interrupts. 0, or -1 with no time source or a bad period.
+ */
+int      sl6806_time_tick_mode(uint32_t period);
+void     sl6806_time_tick(void);
+
 /* The last raw hardware counter value read, whatever the source. Reported to
  * the host in the status query purely so a dead counter can be told apart
  * from an absent one: a register that reads a constant is a different fault
