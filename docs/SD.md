@@ -693,10 +693,11 @@ Three readings of its output:
 MBR or a bare boot sector, directory listing, file read by cluster chain. It
 takes a **block-reader callback and knows nothing about SD**, which is the
 only reason it can be checked at all: `tests/host/test_fat.c` builds real
-FAT16 and FAT32 volumes in memory and reads them back, 43 checks. The FAT
+FAT16 and FAT32 volumes in memory and reads them back, 57 checks. The FAT
 width comes from the cluster count rather than the string in the boot sector,
-long-name entries are skipped rather than parsed as files, and chains are
-followed for both files and directories.
+and chains are followed for both files and directories. The listing gives 8.3
+names; `sl6806_fat_find()` looks a name up by its long name (UTF-8, Japanese
+included) or its 8.3 one, ASCII letters without case.
 
 ```sh
 make SKETCH=examples/SdFiles RUN_MODE=poll run

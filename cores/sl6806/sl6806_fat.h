@@ -35,9 +35,10 @@
  *   - an MBR partition table, or a boot sector at LBA 0 with no table;
  *   - FAT16 and FAT32, including the FAT32 root directory as a cluster
  *     chain and the FAT16 root as a fixed region;
- *   - 8.3 names. Long file names are skipped rather than assembled, and the
- *     short name is what you get - which is enough to find a file and read
- *     it, and honest about what it is doing.
+ *   - 8.3 names from sl6806_fat_readdir(), which skips long-name fragments;
+ *     sl6806_fat_find() looks a name up by its long name (UTF-8, including
+ *     Japanese) or its short one, and sl6806_fat_list() gives each entry with
+ *     its long name.
  *
  * FAT12 is refused rather than half-supported: its 12-bit entries straddle
  * sector boundaries, and no SD card is formatted that way.
@@ -125,6 +126,26 @@ uint32_t sl6806_fat_root(const sl6806_fat_t *fs);
  */
 int sl6806_fat_readdir(const sl6806_fat_t *fs, uint32_t dir_cluster,
                        unsigned index, sl6806_fat_entry_t *out);
+
+/*
+ * Find `name` (UTF-8, one path component) in a directory: an entry whose long
+ * name or 8.3 name equals it, ASCII letters compared without case, as FAT
+ * does. Returns SL6806_FAT_OK with `out` filled in, SL6806_FAT_ERR_END when
+ * no entry has the name, or an I/O error.
+ */
+int sl6806_fat_find(const sl6806_fat_t *fs, uint32_t dir_cluster,
+                    const char *name, sl6806_fat_entry_t *out);
+
+/*
+ * Every file and directory in a directory, in order, with its name: the long
+ * name in UTF-8 when it has one, else the 8.3 name. `fn` returning non-zero
+ * stops the walk. The name is only valid during the call. Returns
+ * SL6806_FAT_OK, or an I/O error.
+ */
+typedef int (*sl6806_fat_list_fn)(const char *name, const sl6806_fat_entry_t *e,
+                                  void *ctx);
+int sl6806_fat_list(const sl6806_fat_t *fs, uint32_t dir_cluster,
+                    sl6806_fat_list_fn fn, void *ctx);
 
 /*
  * Read `len` bytes from `offset` within a file. Returns the number of bytes
