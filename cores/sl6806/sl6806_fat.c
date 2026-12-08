@@ -340,9 +340,14 @@ int sl6806_fat_readdir(const sl6806_fat_t *fs, uint32_t dir_cluster,
  * first, each carrying the checksum of the short entry they belong to. */
 #define LFN_UNITS 260u
 
-struct find_ctx {
-    const char *name;
-    sl6806_fat_entry_t *out;
+/* Called for each file or directory entry with its long name, or NULL when
+ * it has none (or its fragments do not belong to it); non-zero stops the
+ * walk and is returned. */
+typedef int (*entry_fn)(const uint8_t *d, const uint16_t *lfn, void *ctx);
+
+struct lfn_ctx {
+    entry_fn fn;
+    void *ctx;
     uint16_t lfn[LFN_UNITS + 1u];
     uint8_t expect;                    /* next ordinal wanted, 0 = none open */
     uint8_t sum;
@@ -414,9 +419,10 @@ static int match_short(const char *name, const uint8_t *d)
     return name[i] == 0;
 }
 
-static int find_visit(const uint8_t *d, void *p)
+static int lfn_visit(const uint8_t *d, void *p)
 {
-    struct find_ctx *c = (struct find_ctx *)p;
+    struct lfn_ctx *c = (struct lfn_ctx *)p;
+    int r;
 
     if (d[0] == 0xE5) {
         c->expect = 0;
@@ -451,16 +457,36 @@ static int find_visit(const uint8_t *d, void *p)
         c->valid = 0;
         return 0;
     }
-    {
-        /* The name ends at its first NUL; padding after it is 0xFFFF. */
-        int hit = (c->valid && c->sum == short_sum(d) && match_utf16(c->name, c->lfn))
-                || match_short(c->name, d);
+    /* The name ends at its first NUL; padding after it is 0xFFFF. */
+    r = c->fn(d, c->valid && c->sum == short_sum(d) ? c->lfn : 0, c->ctx);
+    c->expect = 0;
+    c->valid = 0;
+    return r;
+}
 
-        c->expect = 0;
-        c->valid = 0;
-        if (!hit)
-            return 0;
-    }
+static int walk_long(const sl6806_fat_t *fs, uint32_t dir_cluster, entry_fn fn,
+                     void *ctx)
+{
+    static struct lfn_ctx c;           /* 0.5 KiB: off the caller's stack */
+
+    c.fn = fn;
+    c.ctx = ctx;
+    c.expect = 0;
+    c.valid = 0;
+    return dir_walk(fs, dir_cluster, lfn_visit, &c);
+}
+
+struct find_ctx {
+    const char *name;
+    sl6806_fat_entry_t *out;
+};
+
+static int find_entry(const uint8_t *d, const uint16_t *lfn, void *p)
+{
+    struct find_ctx *c = (struct find_ctx *)p;
+
+    if (!((lfn && match_utf16(c->name, lfn)) || match_short(c->name, d)))
+        return 0;
     fill_entry(d, c->out);
     return 1;
 }
@@ -468,17 +494,89 @@ static int find_visit(const uint8_t *d, void *p)
 int sl6806_fat_find(const sl6806_fat_t *fs, uint32_t dir_cluster,
                     const char *name, sl6806_fat_entry_t *out)
 {
-    static struct find_ctx c;          /* 0.5 KiB: off the caller's stack */
+    struct find_ctx c;
     int err;
 
     if (!name || !out)
         return SL6806_FAT_ERR_PARAM;
     c.name = name;
     c.out = out;
-    c.expect = 0;
-    c.valid = 0;
-    err = dir_walk(fs, dir_cluster, find_visit, &c);
+    err = walk_long(fs, dir_cluster, find_entry, &c);
     return err == 1 ? SL6806_FAT_OK : err;
+}
+
+struct list_ctx {
+    sl6806_fat_list_fn fn;
+    void *ctx;
+    int stopped;
+};
+
+/* UTF-16 to UTF-8; an unpaired surrogate becomes '?'. */
+static void utf16_to_utf8(const uint16_t *u, char *out, unsigned cap)
+{
+    unsigned n = 0;
+
+    while (*u) {
+        uint32_t c = *u++;
+
+        if (c >= 0xD800u && c < 0xDC00u && *u >= 0xDC00u && *u < 0xE000u)
+            c = 0x10000u + ((c - 0xD800u) << 10) + (*u++ - 0xDC00u);
+        else if (c >= 0xD800u && c < 0xE000u)
+            c = '?';
+        if (c < 0x80u) {
+            if (n + 1 >= cap) break;
+            out[n++] = (char)c;
+        } else if (c < 0x800u) {
+            if (n + 2 >= cap) break;
+            out[n++] = (char)(0xC0u | (c >> 6));
+            out[n++] = (char)(0x80u | (c & 0x3Fu));
+        } else if (c < 0x10000u) {
+            if (n + 3 >= cap) break;
+            out[n++] = (char)(0xE0u | (c >> 12));
+            out[n++] = (char)(0x80u | ((c >> 6) & 0x3Fu));
+            out[n++] = (char)(0x80u | (c & 0x3Fu));
+        } else {
+            if (n + 4 >= cap) break;
+            out[n++] = (char)(0xF0u | (c >> 18));
+            out[n++] = (char)(0x80u | ((c >> 12) & 0x3Fu));
+            out[n++] = (char)(0x80u | ((c >> 6) & 0x3Fu));
+            out[n++] = (char)(0x80u | (c & 0x3Fu));
+        }
+    }
+    out[n] = 0;
+}
+
+static int list_entry(const uint8_t *d, const uint16_t *lfn, void *p)
+{
+    static char name[LFN_UNITS * 3u + 1u];
+    struct list_ctx *c = (struct list_ctx *)p;
+    sl6806_fat_entry_t e;
+
+    fill_entry(d, &e);
+    if (lfn)
+        utf16_to_utf8(lfn, name, sizeof(name));
+    else
+        format_name(d, name);
+    if (c->fn(name, &e, c->ctx)) {
+        c->stopped = 1;
+        return 1;
+    }
+    return 0;
+}
+
+int sl6806_fat_list(const sl6806_fat_t *fs, uint32_t dir_cluster,
+                    sl6806_fat_list_fn fn, void *ctx)
+{
+    struct list_ctx c;
+    int err;
+
+    if (!fn)
+        return SL6806_FAT_ERR_PARAM;
+    c.fn = fn;
+    c.ctx = ctx;
+    c.stopped = 0;
+    err = walk_long(fs, dir_cluster, list_entry, &c);
+    return (err == SL6806_FAT_ERR_END || (err == 1 && c.stopped)) ? SL6806_FAT_OK : err;
 }
 
 /* ------------------------------------------------------------------ */

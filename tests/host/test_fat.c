@@ -478,6 +478,24 @@ static void test_refusals(void)
           "and so is one that fails later, rather than END");
 }
 
+struct listed {
+    char names[20][64];
+    uint32_t clusters[20];
+    unsigned n, stop_at;
+};
+
+static int collect(const char *name, const sl6806_fat_entry_t *e, void *ctx)
+{
+    struct listed *l = (struct listed *)ctx;
+
+    if (l->n < 20u) {
+        snprintf(l->names[l->n], sizeof(l->names[0]), "%s", name);
+        l->clusters[l->n] = e->cluster;
+    }
+    l->n++;
+    return l->stop_at && l->n == l->stop_at;
+}
+
 static void test_long_names(void)
 {
     /* タイトル画面.png, and a name with a character outside the BMP. */
@@ -544,6 +562,27 @@ static void test_long_names(void)
           "an 8.3-only entry in the root");
     CHECK(sl6806_fat_readdir(&fs, 20, 0, &e) == SL6806_FAT_OK
           && strcmp(e.name, "TITLE~1.PNG") == 0, "readdir still gives short names");
+
+    {
+        struct listed l;
+
+        memset(&l, 0, sizeof(l));
+        CHECK(sl6806_fat_list(&fs, 20, collect, &l) == SL6806_FAT_OK, "list walks it all");
+        CHECK(l.n == 12, "12 entries listed (5 named, 7 padding)");
+        CHECK(strcmp(l.names[0], "タイトル画面.png") == 0 && l.clusters[0] == 30u,
+              "the long name in UTF-8");
+        CHECK(strcmp(l.names[1], "ORPHAN~1.TXT") == 0,
+              "orphaned fragments give the 8.3 name");
+        CHECK(strcmp(l.names[2], "\xF0\x9F\x98\x80.txt") == 0, "a surrogate pair in UTF-8");
+        CHECK(strcmp(l.names[10], "CharSet_hero_walking_long.png") == 0
+              && l.clusters[10] == 34u, "a name across clusters");
+        CHECK(strcmp(l.names[11], "ExactlyThirt.") == 0, "a 13-unit name");
+
+        memset(&l, 0, sizeof(l));
+        l.stop_at = 2;
+        CHECK(sl6806_fat_list(&fs, 20, collect, &l) == SL6806_FAT_OK && l.n == 2,
+              "a callback can stop the walk");
+    }
 }
 
 int main(void)
