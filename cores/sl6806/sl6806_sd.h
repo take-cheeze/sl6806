@@ -155,6 +155,8 @@ extern "C" {
  * 3..4 are never written.
  */
 #define SL6806_SD_STA_CMDDONE   (1u << 2)     /* [V] response received */
+#define SL6806_SD_STA_DATAEND   (1u << 3)     /* [V] a written block is out, 0x4952 */
+#define SL6806_SD_STA_TXHALF    (1u << 4)     /* [V] room in the FIFO, 0x4914 */
 #define SL6806_SD_STA_RXHALF    (1u << 5)     /* [V] >= 8 words in the FIFO */
 #define SL6806_SD_STA_CMDCRC    (1u << 6)     /* [V] -> error 1 (0x4CB4) */
 #define SL6806_SD_STA_CMDTMOUT  (1u << 8)     /* [V] -> error 3 (0x4CA4) */
@@ -170,6 +172,9 @@ extern "C" {
 /* DCTRL. [V] 0x4778. */
 #define SL6806_SD_DCTRL_DATAEN  (1u << 3)
 #define SL6806_SD_DCTRL_MULTI   (1u << 14)
+/* [V] Bit 14 is also what the ROM's writes set with DATAEN (0x4862), and
+ * its reads leave clear: the direction. */
+#define SL6806_SD_DCTRL_WRITE   SL6806_SD_DCTRL_MULTI
 
 /*
  * [V] CLKCR, both configurations, transcribed from ROM 0x3D9A and the two
@@ -400,6 +405,14 @@ int sl6806_sd_read_block(uint32_t lba, void *buf);
  * wrong on this one and nothing happens either way.
  */
 int sl6806_sd_read_block_unchecked(uint32_t lba, void *buf, int high_capacity);
+
+/*
+ * Write one 512-byte block, the mask ROM's way (0x4850, 0x4900, 0x495E):
+ * CMD24, the data a word at a time while the FIFO has room, the end of the
+ * data phase, then CMD13 until the card is ready again. `buf` must be
+ * 4-byte aligned. Needs a successful sl6806_sd_begin() or begin_rom().
+ */
+int sl6806_sd_write_block(uint32_t lba, const void *buf);
 
 /*
  * Read `count` consecutive blocks, one CMD17 each. Not CMD18: multi-block

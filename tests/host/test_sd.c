@@ -119,6 +119,11 @@ static uint32_t sta, sta2, clkcr, resp[4];
 static unsigned fifo_words;
 static uint32_t data_left;      /* words still to come after the FIFO */
 static uint32_t data_seed;
+/* CMD24: the words the driver has pushed, and where they were addressed. */
+static uint32_t wblock[128];
+static unsigned wwords;
+static int      writing;
+static uint32_t warg, wdctrl;
 
 /* What the model saw, so order can be asserted. */
 static char trace[512];
@@ -160,6 +165,9 @@ static void model_reset(void)
     rxhalf_acks = 0;
     reset_waited = 0;
     acmd41_arg = 0;
+    writing = 0;
+    wwords = 0;
+    warg = wdctrl = 0;
 }
 
 /* The pattern the modelled card returns, so a drain can be checked word for
@@ -232,6 +240,13 @@ static void execute(uint32_t word)
         resp[1] = card.csd[2];
         resp[0] = card.csd[3];
         break;
+    case 24:
+        resp[0] = 0x00000900u;
+        writing = 1;
+        wwords = 0;
+        warg = argreg;
+        wdctrl = dctrl;
+        break;
     case 17:
         resp[0] = 0x00000900u;          /* R1, transfer state, no errors */
         data_seed = argreg;
@@ -269,7 +284,8 @@ uint32_t sl6806_mmio_read(uint32_t addr)
         case SL6806_SD_DTIMER:  return dtimer;
         case SL6806_SD_DCTRL:   return dctrl;
         case SL6806_SD_STA:
-            return sta | ((fifo_words == 8u) ? SL6806_SD_STA_RXHALF : 0u);
+            return sta | ((fifo_words == 8u) ? SL6806_SD_STA_RXHALF : 0u)
+                       | (writing ? SL6806_SD_STA_TXHALF : 0u);
         case SL6806_SD_RESP0:   return resp[0];
         case SL6806_SD_RESP1:   return resp[1];
         case SL6806_SD_RESP2:   return resp[2];
@@ -325,6 +341,15 @@ void sl6806_mmio_write(uint32_t addr, uint32_t value)
             return;
         case SL6806_SD_DTIMER:  dtimer = value; return;
         case SL6806_SD_DCTRL:   dctrl = value; return;
+        case SL6806_SD_FIFO:
+            if (writing) {
+                wblock[wwords++] = value;
+                if (wwords == 128u) {
+                    writing = 0;
+                    sta |= SL6806_SD_STA_DATAEND;
+                }
+            }
+            return;
         case SL6806_SD_STA:
             if (value & SL6806_SD_STA_RXHALF) {
                 rxhalf_acks++;
@@ -582,6 +607,43 @@ static void test_read_sdsc(void)
     CHECK(argreg == 3u * 512u, "a standard-capacity card is addressed by byte");
 }
 
+static void test_write(void)
+{
+    static uint32_t buf[128];
+    sl6806_sd_card_t info;
+    unsigned i;
+    int ok = 1;
+
+    printf("writing a block\n");
+    for (i = 0; i < 128u; i++)
+        buf[i] = 0xA5000000u | i;
+
+    model_reset();
+    card_sdhc_4g();
+    CHECK(sl6806_sd_begin(&info) == SL6806_SD_OK, "begin succeeds");
+    trace[0] = 0;
+    CHECK(sl6806_sd_write_block(0x77u, buf) == SL6806_SD_OK, "the write succeeds");
+    CHECK(strncmp(trace, "24 13 ", 6) == 0, "CMD24, then CMD13 for ready");
+    CHECK(warg == 0x77u, "a high-capacity card is addressed by block");
+    CHECK((wdctrl & (SL6806_SD_DCTRL_WRITE | SL6806_SD_DCTRL_DATAEN))
+          == (SL6806_SD_DCTRL_WRITE | SL6806_SD_DCTRL_DATAEN),
+          "the direction and data-enable bits are set before the command");
+    CHECK(!(dctrl & SL6806_SD_DCTRL_WRITE), "the direction bit is cleared after");
+    CHECK(wwords == 128u, "128 words reach the FIFO");
+    for (i = 0; i < 128u; i++)
+        if (wblock[i] != buf[i])
+            ok = 0;
+    CHECK(ok, "every word, in order");
+
+    model_reset();
+    card_sdsc_2g();
+    CHECK(sl6806_sd_begin(&info) == SL6806_SD_OK, "begin succeeds");
+    CHECK(sl6806_sd_write_block(3u, buf) == SL6806_SD_OK, "an SDSC write succeeds");
+    CHECK(warg == 3u * 512u, "a standard-capacity card is addressed by byte");
+    CHECK(sl6806_sd_write_block(3u, (const uint8_t *)buf + 1) == SL6806_SD_ERR_STATE,
+          "a misaligned buffer is refused");
+}
+
 static void test_read_guards(void)
 {
     static uint32_t buf[128];
@@ -691,6 +753,7 @@ int main(void)
     test_dead_controller();
     test_read_sdhc();
     test_read_sdsc();
+    test_write();
     test_read_guards();
     test_capacity();
     test_end();
