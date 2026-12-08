@@ -651,6 +651,59 @@ static void test_create(void)
           "a slash is not a name");
 }
 
+static void test_replace(void)
+{
+    sl6806_fat_t fs;
+    sl6806_fat_entry_t e;
+    sl6806_fat_alloc_t a;
+    static uint8_t data[1536 + 36], back[1536];
+    unsigned i;
+
+    printf("replacing files\n");
+    build_fat32();
+    CHECK(sl6806_fat_mount(&fs, card_read, NULL) == SL6806_FAT_OK, "it mounts");
+    for (i = 0; i < sizeof(data); i++)
+        data[i] = (uint8_t)(i * 7u + 3u);
+
+    /* A name that is not there is created. */
+    CHECK(sl6806_fat_alloc(&fs, 1000, &a) == SL6806_FAT_OK && a.count == 2u, "two clusters");
+    card_write(a.lba, data, NULL);
+    card_write(a.lba + 1u, data + 512, NULL);
+    CHECK(sl6806_fat_replace(&fs, card_write, NULL, 2, "Save01.lsd", &a) == SL6806_FAT_OK,
+          "a new name is created");
+    CHECK(sl6806_fat_find(&fs, 2, "Save01.lsd", &e) == SL6806_FAT_OK && e.size == 1000u
+          && e.cluster == a.first, "and found");
+    {
+        uint32_t old = e.cluster;
+
+        /* Over it: a new chain, the entry switched, the old chain freed. */
+        CHECK(sl6806_fat_alloc(&fs, 1500, &a) == SL6806_FAT_OK && a.count == 3u
+              && a.first != old && a.first != old + 1u, "the new copy's clusters are free ones");
+        for (i = 0; i < 3u; i++)
+            card_write(a.lba + i, data + 36 + i * 512u, NULL);
+        CHECK(sl6806_fat_replace(&fs, card_write, NULL, 2, "SAVE01.LSD", &a) == SL6806_FAT_OK,
+              "replace succeeds, by either name");
+        CHECK(sl6806_fat_find(&fs, 2, "Save01.lsd", &e) == SL6806_FAT_OK && e.size == 1500u
+              && e.cluster == a.first, "the entry names the new chain");
+        CHECK(sl6806_fat_read(&fs, e.cluster, 0, back, 1500) == 1500
+              && memcmp(back, data + 36, 1500) == 0, "the new data reads back");
+        CHECK(sl6806_fat_next_cluster(&fs, old) == 0 && sl6806_fat_next_cluster(&fs, old + 1u) == 0,
+              "the old chain is free");
+        {
+            const uint8_t *f1 = sector(img.fat_lba), *f2 = sector(img.fat_lba + 1536u);
+            CHECK(memcmp(f1 + old * 4, "\0\0\0\0\0\0\0\0", 8) == 0
+                  && memcmp(f2 + old * 4, "\0\0\0\0\0\0\0\0", 8) == 0,
+                  "in both FAT copies");
+        }
+        CHECK(sl6806_fat_alloc(&fs, 1000, &a) == SL6806_FAT_OK && a.first == old,
+              "and found again by the next allocation");
+    }
+    CHECK(sl6806_fat_alloc(&fs, 0, &a) == SL6806_FAT_OK, "an empty copy");
+    CHECK(sl6806_fat_replace(&fs, card_write, NULL, 2, "Save01.lsd", &a) == SL6806_FAT_OK
+          && sl6806_fat_find(&fs, 2, "Save01.lsd", &e) == SL6806_FAT_OK && e.size == 0u
+          && e.cluster == 0u, "replaces it with nothing");
+}
+
 int main(void)
 {
     printf("test_fat\n");
@@ -659,6 +712,7 @@ int main(void)
     test_fat32();
     test_long_names();
     test_create();
+    test_replace();
     test_refusals();
 
     printf("%d checks, %d failures\n", checks, failures);
